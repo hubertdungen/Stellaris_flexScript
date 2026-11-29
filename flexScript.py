@@ -2984,7 +2984,7 @@ def check_if_any_custom_is_none():
     is_any_custom_none = any(var is None for var in variables)
     is_any_custom_zero = any(var == 0 for var in variables)
     
-    if is_any_custom_zero: is_any_custom_none = True   # A zero value is treated like a missing one
+    # Zero is a valid custom value (ask_whole_number accepts it), so only missing values restart the customization
     
     if is_any_custom_none or is_any_custom_zero:
         if fs_mode == "DEBUG": print("DEBUG:  At least one variable is None or Zero")
@@ -4099,8 +4099,12 @@ def main_updated():
         any_settings_alteration = True
         customization_succeeded = False
         if not virgin and fs_settings_present: separator_timer(1), print("At least one of the customization variable is null or zero in fs_settings..."), separator_timer(2) 
-        print("\n### INITIATING MPP CUSTOMIZATION PROCESS ###")   
+        print("\n### INITIATING MPP CUSTOMIZATION PROCESS ###")
         separator_timer(2)
+        try:
+            detect_symbiosis(report=False)   # So the customization menu can show the companion mod's civic tip
+        except Exception:
+            pass
         customization_succeeded = main_customization()
         if customization_succeeded:
             print("# Values submitted")
