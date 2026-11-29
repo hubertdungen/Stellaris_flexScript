@@ -65,6 +65,7 @@ symbiosis_mods = []                # Stellar Symbiosis copies detected on this r
 symbiosis_name = "Autonomus: Corpora Stellarum"
 symbiosis_known_names = ("Autonomus: Corpora Stellarum", "Stellar Symbiosis", "Corporate Cosmos")
 symbiosis_fingerprint = os.path.join("common", "scripted_variables", "sym_00_config.txt")
+symbiosis_folder = os.path.join("stellar_symbiosis_dev", "symbiosis")   # Its development folder (name unchanged)
 workshop_api_url = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
 mpp_define_keys = ("ETHOS_MAX_POINTS", "GOVERNMENT_CIVIC_POINTS_BASE")
 mpp_species_vars = ("machine_trait_points", "machine_max_traits", "species_trait_points", "species_max_traits")
@@ -945,12 +946,20 @@ def find_named_mods(mods, names):
     return [mod for mod in mods if (mod.get("name") or "").strip().lower() in wanted]
 
 
+def is_symbiosis_folder(path):
+    """True for the companion mod's development folder or a folder holding its 'sym_' fingerprint file."""
+    if not path:
+        return False
+    normalized = os.path.normcase(os.path.normpath(path))
+    return (normalized.endswith(os.sep + os.path.normcase(symbiosis_folder))
+            or os.path.isfile(os.path.join(path, symbiosis_fingerprint)))
+
+
 def find_symbiosis_mods(mods):
-    """The companion mod, by any of its names or by its 'sym_' fingerprint file (its name may change again)."""
+    """The companion mod, by its folder / 'sym_' fingerprint file or any of its names (the name changed twice)."""
     by_name = find_named_mods(mods, symbiosis_known_names)
-    by_fingerprint = [mod for mod in mods if mod not in by_name and mod.get("path")
-                      and os.path.isfile(os.path.join(mod["path"], symbiosis_fingerprint))]
-    return by_name + by_fingerprint
+    by_folder = [mod for mod in mods if mod not in by_name and is_symbiosis_folder(mod.get("path"))]
+    return by_name + by_folder
 
 
 def symbiosis_display_name():

@@ -297,6 +297,9 @@ def test_discover_symbiosis_and_conflicts():
     fingerprinted = os.path.join(mod_root, "renamed_again")
     write(os.path.join(fingerprinted, "descriptor.mod"), 'name="Some Future Name"\n')
     write(os.path.join(fingerprinted, fs.symbiosis_fingerprint), "@sym_x = 1\n")
+    assert fs.is_symbiosis_folder(symbiosis) and fs.is_symbiosis_folder(fingerprinted)
+    assert fs.is_symbiosis_folder(os.path.join(SANDBOX, "x", "stellar_symbiosis_dev", "symbiosis"))   # by folder only
+    assert not fs.is_symbiosis_folder(os.path.join(mod_root, "stellar_symbiosis_dev", "phase1"))
     write(os.path.join(symbiosis, "common", "governments", "civics", "sym_civics.txt"),
           "civic_sym_corporate_security_state = {\n}\n# civic_commented_out = {\ncivic_sym_corporate_private = {\n}\n")
     write(os.path.join(mod_root, "stellar_symbiosis_dev", "phase1", "other", "descriptor.mod"), 'name="Other Mod"\n')
