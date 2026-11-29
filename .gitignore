@@ -5,3 +5,9 @@ conver_audio.py
 audio_base64.txt
 steamcmd/
 workshop_build.vdf
+fs_backups/
+*.fstmp
+__pycache__/
+build/
+dist/
+*.stackdump

@@ -1,12 +1,15 @@
 import sys
 import os
+import re
 import time
 import string
 import json
 import shutil
+import codecs
+import argparse
 import subprocess
-import subprocess
-import getpass
+import urllib.parse
+import urllib.request
 # import pygame
 
 
@@ -14,10 +17,10 @@ import getpass
 # Declare IDs, Versions and Mode Variables
 stellaris_id = "281990"          # This might need updating if Stellaris' game id changes
 mod_id = "3038118849"            # This is the mod id that might need updating if the Mod id changes
-flex_v = "2.1.2"                 # Flex Script version
-flex_ab_v = "2.1.2"              # The real constant version of this FS Script
+flex_v = "2.2.0"                 # Flex Script version (overwritten by the version stored in fs_settings.json when it is loaded)
+flex_ab_v = "2.2.0"              # The real constant version of this FS Script
 mod_v = "1"                      # Mod version
-stellaris_v = "4.4.4"            # Designed for Stellaris Version...
+stellaris_v = "4.6.0"            # Designed for Stellaris Version...
 fs_set_st_v = None               # The version of "Designed for Stellaris Version" that was stored last time on the settings file  // This is intended for troubleshooting
 virgin = True                    # Is it the first time FS is being run?
 fs_mode = "NORMAL"                # NORMAL - Normal mode as it was intended to work /// RUSH - Fast mode, tries to run in the most autonomous & quick way /// DEBUG - Software Dev Mode  // SERVER - Server client ready
@@ -48,6 +51,27 @@ tutorial_active = True
 is_any_custom_none = True     # Check if any MPP customization variable is Null / None 
 auto_update_enabled = False   # Turns auto-update on or off
 mod_update_ready = False      # Becomes True after mod files are updated
+
+# Declare update-awareness variables (stored in fs_settings.json since v2.2.0)
+last_seen_stellaris_v = None       # Stellaris "rawVersion" seen on the last run (e.g. "v4.6.0")
+auto_update_on_game_change = True  # Re-sync MPP automatically when the Stellaris version changes
+check_workshop_updates = True      # Ask Steam's public Web API whether MPP has a newer Workshop version
+mpp_local_timeupdated = None       # MPP "timeupdated" from Steam's workshop manifest on the last run
+symbiosis_directory = None         # Optional manual path to the Stellar Symbiosis mod folder
+symbiosis_mods = []                # Stellar Symbiosis copies detected on this run (not saved)
+
+# Companion mod Flex Script keeps an eye on. Working title "Stellar Symbiosis", renamed by its author on
+# 2026-11-29; it keeps its internal "sym_" script prefix, so a file name is used as a fingerprint too.
+symbiosis_name = "Autonomus: Corpora Stellarum"
+symbiosis_known_names = ("Autonomus: Corpora Stellarum", "Stellar Symbiosis", "Corporate Cosmos")
+symbiosis_fingerprint = os.path.join("common", "scripted_variables", "sym_00_config.txt")
+workshop_api_url = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+mpp_define_keys = ("ETHOS_MAX_POINTS", "GOVERNMENT_CIVIC_POINTS_BASE")
+mpp_species_vars = ("machine_trait_points", "machine_max_traits", "species_trait_points", "species_max_traits")
+mpp_archetypes = ("BIOLOGICAL", "ROBOT", "MACHINE", "PRESAPIENT", "LITHOID", "OTHER")
+valid_fs_modes = ("NORMAL", "FAST", "RUSH", "DEBUG", "SERVER")
+backups_folder_name = "fs_backups"
+backups_to_keep = 10
 
 ## Declare General Variables
 prompt = None
@@ -155,8 +179,12 @@ Here are some tips to ensure a smooth experience:
   Just ensure the executable and settings files are in the same folder. If possible, the script will handle the rest, 
   making multiplayer setup with friends a breeze.
 
-- Semi-Automatic Mod Updates: Activate this feature in the settings to keep your mod updated accordingly to Stellaris updates. 
+- Semi-Automatic Mod Updates: Activate this feature in the settings to keep your mod updated accordingly to Stellaris updates.
   With this, the script will automatically adapt to game updates, reducing your waiting time for manual mod maintenance.
+
+- Game Update Awareness: on every start FS compares the installed Stellaris version with the last run.
+  When the game changed, it re-syncs MPP with the new vanilla files and updates the mod's supported_version.
+  It also tells you when a newer MPP is on the Steam Workshop. Run "flexScript --auto" to do this without questions.
 
 For additional support or inquiries, consult the README on GitHub or ask on the Steam community page.
 
@@ -227,7 +255,11 @@ help_texts = {
         "5. Settings: Modify script settings like mode (NORMAL, FAST, etc.) and update game/mod IDs.\n"
         "6. Update: Update mod files based on the latest game updates or customization changes.\n"
         "7. Prepare for Server Clients: Setup the script for server client use, optimizing for multiplayer game hosting.\n"
-        "8. Quit: Exit Flex Script.\n\n"
+        "8. Quit: Exit Flex Script.\n"
+        "9/10. Save / Load the fs_settings.json file.\n"
+        "11. Publish: Upload MPP to the Steam Workshop with SteamCMD (shown after an update).\n"
+        "12. Check: Stellaris version vs. MPP, newer MPP on the Workshop, and the companion mod\n"
+        "    Autonomus: Corpora Stellarum (ex Stellar Symbiosis).\n\n"
         "Each option is designed to provide a specific functionality, from basic setup to advanced customization and preparation for server hosting."   
     ),
     "other": (
@@ -258,6 +290,8 @@ def display_main_menu_header():
     print("10. Load Settings")
     if mod_update_ready:
         print("11. PUBLISH:      Upload mod to Steam")
+    print("\n-- UPDATES --")
+    print(f"12. CHECK:       Stellaris version, MPP on the Workshop and {symbiosis_name}")
     print("\n\n")
 
 
@@ -350,7 +384,885 @@ def with_history(func):
 
 
 
- ### PATH FINDERS #########################################################################   
+ ### FILE, VERSION, STEAM & MOD HELPERS ###################################################
+ #
+ # Small, prompt-free helpers. They never call input() or sleep, so they are shared by the
+ # interactive menus, the headless --auto/--check modes and selfcheck.py.
+
+
+## Text files (Paradox script files are UTF-8, sometimes with a BOM)
+def read_text_file(file_path):
+    """
+    Read a text/script file without mangling its bytes.
+    Returns (text, has_bom). Bytes that are not valid UTF-8 are kept through 'surrogateescape',
+    so write_text_file() writes them back exactly as they were.
+    """
+    with open(file_path, "rb") as text_file:
+        raw = text_file.read()
+    has_bom = raw.startswith(codecs.BOM_UTF8)
+    if has_bom:
+        raw = raw[len(codecs.BOM_UTF8):]
+    return raw.decode("utf-8", errors="surrogateescape"), has_bom
+
+
+def write_text_file(file_path, text, has_bom=False):
+    """Write text atomically (temporary file + replace), optionally with a UTF-8 BOM."""
+    data = text.encode("utf-8", errors="surrogateescape")
+    if has_bom:
+        data = codecs.BOM_UTF8 + data
+    tmp_path = file_path + ".fstmp"
+    with open(tmp_path, "wb") as text_file:
+        text_file.write(data)
+    os.replace(tmp_path, file_path)
+
+
+def strip_script_comments(text):
+    return re.sub(r"#[^\n]*", "", text or "")
+
+
+def same_path(path_a, path_b):
+    if not path_a or not path_b:
+        return False
+    return os.path.normcase(os.path.normpath(path_a)) == os.path.normcase(os.path.normpath(path_b))
+
+
+def unique_paths(paths):
+    result, seen = [], set()
+    for path in paths:
+        if not path:
+            continue
+        key = os.path.normcase(os.path.normpath(path))
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def format_timestamp(timestamp):
+    if not timestamp:
+        return "unknown"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(int(timestamp)))
+    except (ValueError, OverflowError, OSError):
+        return str(timestamp)
+
+
+## Versions ("v4.6.0", "Corona Borealis v4.6.0 (3d1a)", "v4.6.*", "3.10.*", "v*.*.*")
+def parse_version_parts(version):
+    """Return the version components as strings (digits or '*'), or None if there is no version."""
+    if not version:
+        return None
+    match = re.search(r"[\d*]+(?:\.[\d*]+)*", str(version))
+    if not match:
+        return None
+    return [part if part.isdigit() else "*" for part in match.group(0).split(".")]
+
+
+def version_key(version):
+    """Comparable tuple of the numeric components ('*' counts as 0)."""
+    parts = parse_version_parts(version)
+    if not parts:
+        return None
+    return tuple(int(part) if part.isdigit() else 0 for part in parts)
+
+
+def supported_version_for(game_version):
+    """'v4.6.0' -> 'v4.6.*' (the supported_version style MPP uses)."""
+    parts = parse_version_parts(game_version)
+    if not parts or len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    return f"v{int(parts[0])}.{int(parts[1])}.*"
+
+
+def supported_version_matches(supported_version, game_version):
+    """Does a descriptor's supported_version cover this game version? '*' matches anything after it."""
+    supported = parse_version_parts(supported_version)
+    game = parse_version_parts(game_version)
+    if not supported or not game:
+        return False
+    for index, part in enumerate(supported):
+        if part == "*" or index >= len(game):
+            return True
+        if game[index] == "*" or int(part) != int(game[index]):
+            return False
+    return True
+
+
+## Stellaris launcher-settings.json
+def read_launcher_settings(game_dir):
+    """Parse <game>/launcher-settings.json. Falls back to a regex read if the JSON is malformed."""
+    if not game_dir:
+        return {}
+    settings_path = os.path.join(game_dir, "launcher-settings.json")
+    if not os.path.isfile(settings_path):
+        return {}
+    try:
+        text, _ = read_text_file(settings_path)
+    except OSError:
+        return {}
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except ValueError:
+        pass
+    data = {}
+    for key in ("rawVersion", "version", "gameDataPath"):
+        match = re.search(r'"%s"\s*:\s*"([^"]*)"' % key, text)
+        if match:
+            data[key] = match.group(1)
+    return data
+
+
+def read_game_version(game_dir):
+    """Return Stellaris' version as 'vX.Y.Z' (from rawVersion, or version), or None."""
+    settings = read_launcher_settings(game_dir)
+    parts = parse_version_parts(settings.get("rawVersion") or settings.get("version"))
+    if not parts:
+        return None
+    return "v" + ".".join(parts)
+
+
+## Mod descriptors (descriptor.mod / ugc_<id>.mod)
+def parse_descriptor_text(text):
+    info = {}
+    for key in ("name", "version", "supported_version", "remote_file_id", "path", "archive"):
+        match = re.search(r'^[ \t]*%s[ \t]*=[ \t]*"([^"]*)"' % key, text or "", re.MULTILINE)
+        if match:
+            info[key] = match.group(1)
+    return info
+
+
+def read_descriptor(descriptor_path):
+    try:
+        text, _ = read_text_file(descriptor_path)
+    except OSError:
+        return {}
+    return parse_descriptor_text(text)
+
+
+def set_descriptor_supported_version(descriptor_path, new_version):
+    """Set supported_version="..." in a descriptor (only that line changes). Returns True if the file changed."""
+    text, has_bom = read_text_file(descriptor_path)
+    pattern = re.compile(r'^([ \t]*supported_version[ \t]*=[ \t]*)"([^"]*)"', re.MULTILINE)
+    match = pattern.search(text)
+    if match:
+        if match.group(2) == new_version:
+            return False
+        text = text[:match.start()] + f'{match.group(1)}"{new_version}"' + text[match.end():]
+    else:
+        newline = "\r\n" if "\r\n" in text else "\n"
+        if text and not text.endswith("\n"):
+            text += newline
+        text += f'supported_version="{new_version}"{newline}'
+    write_text_file(descriptor_path, text, has_bom)
+    return True
+
+
+def bump_descriptors(descriptor_paths, game_version):
+    """
+    Point supported_version at the current game version ('v4.6.*') in every descriptor that does
+    not already cover it. Returns [(path, old_value, new_value)] for the files that changed.
+    """
+    target = supported_version_for(game_version)
+    changes = []
+    if not target:
+        return changes
+    for descriptor_path in unique_paths(descriptor_paths):
+        if not os.path.isfile(descriptor_path):
+            continue
+        old_value = read_descriptor(descriptor_path).get("supported_version")
+        if old_value and supported_version_matches(old_value, game_version):
+            continue
+        if set_descriptor_supported_version(descriptor_path, target):
+            changes.append((descriptor_path, old_value, target))
+    return changes
+
+
+## Valve KeyValues files (libraryfolders.vdf, appworkshop_<app>.acf)
+def parse_vdf(text):
+    """Minimal Valve KeyValues parser -> nested dicts of strings."""
+    root = {}
+    stack = [root]
+    key = None
+    token_re = re.compile(r'"((?:\\.|[^"\\])*)"|(\{)|(\})|(//[^\n]*)|([^\s{}"]+)')
+    for match in token_re.finditer(text or ""):
+        quoted, open_brace, close_brace, comment, bare = match.groups()
+        if comment is not None:
+            continue
+        if open_brace:
+            child = {}
+            if key is not None:
+                stack[-1][key] = child
+            stack.append(child)
+            key = None
+        elif close_brace:
+            if len(stack) > 1:
+                stack.pop()
+            key = None
+        else:
+            token = re.sub(r"\\(.)", r"\1", quoted) if quoted is not None else bare
+            if key is None:
+                key = token
+            else:
+                stack[-1][key] = token
+                key = None
+    return root
+
+
+def vdf_get(node, *keys):
+    """Case-insensitive nested lookup in a parse_vdf() result."""
+    for key in keys:
+        if not isinstance(node, dict):
+            return None
+        wanted = str(key).lower()
+        node = next((value for name, value in node.items() if name.lower() == wanted), None)
+    return node
+
+
+## Steam installation and libraries
+def steam_root_candidates():
+    roots = []
+    if os.name == "nt":
+        try:
+            import winreg
+            registry_keys = (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+            )
+            for hive, sub_key, value_name in registry_keys:
+                try:
+                    with winreg.OpenKey(hive, sub_key) as reg_key:
+                        value, _ = winreg.QueryValueEx(reg_key, value_name)
+                        if value:
+                            roots.append(os.path.normpath(value))
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+        roots += [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"]
+    else:
+        home = os.path.expanduser("~")
+        roots += [
+            os.path.join(home, ".steam", "steam"),
+            os.path.join(home, ".local", "share", "Steam"),
+            os.path.join(home, "Library", "Application Support", "Steam"),
+        ]
+    return [root for root in unique_paths(roots) if os.path.isdir(root)]
+
+
+def parse_library_folders(text):
+    """Library paths listed in a libraryfolders.vdf (new and old Steam formats)."""
+    folders = vdf_get(parse_vdf(text), "libraryfolders") or {}
+    paths = []
+    for name, entry in folders.items():
+        if isinstance(entry, dict):
+            path = vdf_get(entry, "path")
+        else:
+            path = entry if name.isdigit() else None
+        if path:
+            paths.append(path)
+    return paths
+
+
+def steam_library_folders():
+    libraries = []
+    for root in steam_root_candidates():
+        libraries.append(root)
+        vdf_path = os.path.join(root, "steamapps", "libraryfolders.vdf")
+        if os.path.isfile(vdf_path):
+            try:
+                libraries += parse_library_folders(read_text_file(vdf_path)[0])
+            except OSError:
+                pass
+    return [library for library in unique_paths(libraries) if os.path.isdir(library)]
+
+
+def steam_library_game_paths():
+    return [os.path.join(library, "steamapps", "common", "Stellaris") for library in steam_library_folders()]
+
+
+def workshop_content_dirs(app_id=None):
+    app_id = app_id or stellaris_id
+    dirs = [os.path.join(library, "steamapps", "workshop", "content", app_id) for library in steam_library_folders()]
+    return [path for path in dirs if os.path.isdir(path)]
+
+
+def find_stellaris_in_steam_libraries():
+    for path in steam_library_game_paths():
+        if os.path.isfile(os.path.join(path, st_confirmation_key)):
+            return path
+    return None
+
+
+## MPP folder resolution
+def is_mpp_directory(path, expected_id=None):
+    """True if 'path' is the MPP mod folder itself (not the Workshop content folder above it)."""
+    expected_id = str(expected_id or mod_id)
+    if not path or not os.path.isdir(path):
+        return False
+    descriptor_path = os.path.join(path, "descriptor.mod")
+    if os.path.isfile(descriptor_path):
+        info = read_descriptor(descriptor_path)
+        if info.get("remote_file_id") == expected_id:
+            return True
+        if info.get("name", "").lower().startswith("more picks"):
+            return True
+    folder_name = os.path.basename(os.path.normpath(path))
+    return folder_name == expected_id and (os.path.isfile(descriptor_path) or os.path.isdir(os.path.join(path, "common")))
+
+
+def resolve_mpp_directory(path, app_id=None, expected_id=None):
+    """
+    Accept the MPP folder, '.../content/281990', '.../workshop/content', '.../steamapps/workshop'
+    or a Steam library folder, and return the MPP folder itself (or None).
+    """
+    if not path:
+        return None
+    app_id = str(app_id or stellaris_id)
+    expected_id = str(expected_id or mod_id)
+    base = os.path.normpath(path)
+    candidates = [
+        base,
+        os.path.join(base, expected_id),
+        os.path.join(base, app_id, expected_id),
+        os.path.join(base, "content", app_id, expected_id),
+        os.path.join(base, "workshop", "content", app_id, expected_id),
+        os.path.join(base, "steamapps", "workshop", "content", app_id, expected_id),
+    ]
+    for candidate in candidates:
+        if is_mpp_directory(candidate, expected_id):
+            return candidate
+    return None
+
+
+def find_mpp_in_steam_libraries():
+    for content_dir in workshop_content_dirs(stellaris_id):
+        found = resolve_mpp_directory(content_dir)
+        if found:
+            return found
+    return None
+
+
+## Steam Workshop: local manifest + public Web API
+def workshop_manifest_path(item_dir, app_id=None):
+    """<lib>/steamapps/workshop/content/<app>/<id> -> <lib>/steamapps/workshop/appworkshop_<app>.acf"""
+    app_id = app_id or stellaris_id
+    workshop_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.normpath(item_dir))))
+    return os.path.join(workshop_dir, f"appworkshop_{app_id}.acf")
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_workshop_item_state(acf_text, item_id):
+    """Read one item from an appworkshop_<app>.acf text -> {'timeupdated', 'latest_timeupdated', 'needs_update'} or None."""
+    root = vdf_get(parse_vdf(acf_text), "AppWorkshop") or {}
+    installed = vdf_get(root, "WorkshopItemsInstalled", str(item_id)) or {}
+    details = vdf_get(root, "WorkshopItemDetails", str(item_id)) or {}
+    if not installed and not details:
+        return None
+    local = _to_int(vdf_get(installed, "timeupdated")) or _to_int(vdf_get(details, "timeupdated"))
+    latest = _to_int(vdf_get(details, "latest_timeupdated"))
+    return {
+        "timeupdated": local,
+        "latest_timeupdated": latest,
+        "needs_update": bool(local and latest and latest > local),
+    }
+
+
+def read_workshop_item_state(acf_path, item_id):
+    try:
+        return parse_workshop_item_state(read_text_file(acf_path)[0], item_id)
+    except OSError:
+        return None
+
+
+def parse_workshop_details(payload):
+    """Parse a GetPublishedFileDetails response -> {id: {'title', 'time_updated'}} (only found items)."""
+    result = {}
+    response = (payload or {}).get("response") or {}
+    for item in response.get("publishedfiledetails") or []:
+        if not isinstance(item, dict) or item.get("result") != 1:
+            continue
+        file_id = str(item.get("publishedfileid") or "")
+        if file_id:
+            result[file_id] = {"title": item.get("title"), "time_updated": _to_int(item.get("time_updated"))}
+    return result
+
+
+def fetch_workshop_details(item_ids, timeout=6):
+    """Ask Steam's public Web API (no key needed, only the item ids are sent). Returns {} on any failure."""
+    ids = [str(item_id) for item_id in item_ids if item_id]
+    if not ids:
+        return {}
+    form = {"itemcount": str(len(ids))}
+    for index, item_id in enumerate(ids):
+        form[f"publishedfileids[{index}]"] = item_id
+    request = urllib.request.Request(
+        workshop_api_url,
+        data=urllib.parse.urlencode(form).encode("ascii"),
+        headers={"User-Agent": f"FlexScript/{flex_ab_v}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return {}
+    return parse_workshop_details(payload)
+
+
+def workshop_item_status(item_id, item_dir, app_id=None, online=True, fetch=None):
+    """
+    Compare the local copy of a Workshop item with what Steam knows about.
+    Returns {'local', 'steam_latest', 'remote', 'newer', 'online_ok'} (timestamps are Unix seconds).
+    """
+    status = {"local": None, "steam_latest": None, "remote": None, "newer": False, "online_ok": False}
+    if item_dir:
+        state = read_workshop_item_state(workshop_manifest_path(item_dir, app_id), item_id)
+        if state:
+            status["local"] = state["timeupdated"]
+            status["steam_latest"] = state["latest_timeupdated"]
+    if online:
+        details = (fetch or fetch_workshop_details)([item_id]).get(str(item_id))
+        if details and details.get("time_updated"):
+            status["remote"] = details["time_updated"]
+            status["online_ok"] = True
+    newest = max([value for value in (status["steam_latest"], status["remote"]) if value] or [0])
+    status["newer"] = bool(status["local"] and newest > status["local"])
+    return status
+
+
+def describe_workshop_status(label, status, online_requested=True):
+    lines = []
+    if not status["local"]:
+        lines.append(f"{label}: not found in Steam's Workshop manifest (is it subscribed and downloaded?).")
+        if status["remote"]:
+            lines.append(f"   Workshop version: {format_timestamp(status['remote'])}.")
+        return lines
+    newest = max([value for value in (status["steam_latest"], status["remote"]) if value] or [0])
+    if status["newer"]:
+        lines.append(f"{label}: a NEWER version is on the Steam Workshop (updated {format_timestamp(newest)}; "
+                     f"your copy: {format_timestamp(status['local'])}).")
+        lines.append("   Let Steam download it (restart Steam if it does not start), then run Flex Script again.")
+    else:
+        lines.append(f"{label}: up to date (your copy: {format_timestamp(status['local'])}).")
+    if online_requested and not status["online_ok"]:
+        lines.append("   (Steam Web API not reachable: only Steam's local manifest was checked.)")
+    return lines
+
+
+## Stellaris user folder and mod discovery (used for Stellar Symbiosis)
+def user_documents_dir():
+    if os.name == "nt":
+        try:
+            import winreg
+            shell_folders = r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, shell_folders) as reg_key:
+                value, _ = winreg.QueryValueEx(reg_key, "Personal")
+                value = os.path.expandvars(value)
+                if os.path.isdir(value):
+                    return value
+        except (ImportError, OSError):
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
+def stellaris_user_directory(game_dir=None):
+    """Documents/Paradox Interactive/Stellaris (as declared by gameDataPath in launcher-settings.json)."""
+    data_path = read_launcher_settings(game_dir).get("gameDataPath") if game_dir else None
+    if data_path:
+        data_path = data_path.replace("%USER_DOCUMENTS%", user_documents_dir())
+        data_path = data_path.replace("$LINUX_DATA_HOME", os.path.join(os.path.expanduser("~"), ".local", "share"))
+        data_path = os.path.normpath(os.path.expandvars(data_path))
+        if os.path.isdir(data_path):
+            return data_path
+    fallback = os.path.join(user_documents_dir(), "Paradox Interactive", "Stellaris")
+    return fallback if os.path.isdir(fallback) else None
+
+
+def discover_mods(user_dir=None, workshop_dirs=(), max_depth=3):
+    """
+    Find mods in <user_dir>/mod (launcher *.mod files and folders with a descriptor.mod, up to
+    max_depth deep, skipping folders that start with '.' or '_') and in Workshop content folders.
+    Returns a list of dicts: name, version, supported_version, remote_file_id, path, source, descriptors.
+    """
+    mods = {}
+
+    def add(mod_path, descriptor_path, source):
+        info = read_descriptor(descriptor_path)
+        key = os.path.normcase(os.path.normpath(mod_path)) if mod_path else os.path.normcase(descriptor_path)
+        entry = mods.get(key)
+        if entry is None:
+            entry = {"path": mod_path, "source": source, "descriptors": []}
+            mods[key] = entry
+        entry["descriptors"].append(descriptor_path)
+        # A folder's own descriptor.mod is the source of truth; a launcher *.mod only fills gaps.
+        own_descriptor = os.path.basename(descriptor_path).lower() == "descriptor.mod"
+        for field in ("name", "version", "supported_version", "remote_file_id"):
+            if field in info and (own_descriptor or field not in entry):
+                entry[field] = info[field]
+        if own_descriptor:
+            entry["source"] = source
+
+    mod_root = os.path.join(user_dir, "mod") if user_dir else None
+    if mod_root and os.path.isdir(mod_root):
+        for dirpath, dirnames, filenames in os.walk(mod_root):
+            depth = 0 if same_path(dirpath, mod_root) else os.path.relpath(dirpath, mod_root).count(os.sep) + 1
+            if depth == 0:
+                for file_name in sorted(filenames):
+                    if file_name.lower().endswith(".mod"):
+                        launcher_file = os.path.join(dirpath, file_name)
+                        target = read_descriptor(launcher_file).get("path")
+                        if target and not os.path.isabs(target):
+                            target = os.path.join(user_dir, target)
+                        if target:
+                            add(os.path.normpath(target), launcher_file, "launcher")
+            elif "descriptor.mod" in filenames:
+                add(dirpath, os.path.join(dirpath, "descriptor.mod"), "local")
+                dirnames[:] = []
+                continue
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith((".", "_"))) if depth < max_depth else []
+
+    for content_dir in workshop_dirs or ():
+        if not os.path.isdir(content_dir):
+            continue
+        for entry_name in sorted(os.listdir(content_dir)):
+            descriptor_path = os.path.join(content_dir, entry_name, "descriptor.mod")
+            if os.path.isfile(descriptor_path):
+                add(os.path.join(content_dir, entry_name), descriptor_path, "workshop")
+
+    return list(mods.values())
+
+
+def find_named_mods(mods, names):
+    wanted = {name.strip().lower() for name in ([names] if isinstance(names, str) else names)}
+    return [mod for mod in mods if (mod.get("name") or "").strip().lower() in wanted]
+
+
+def find_symbiosis_mods(mods):
+    """The companion mod, by any of its names or by its 'sym_' fingerprint file (its name may change again)."""
+    by_name = find_named_mods(mods, symbiosis_known_names)
+    by_fingerprint = [mod for mod in mods if mod not in by_name and mod.get("path")
+                      and os.path.isfile(os.path.join(mod["path"], symbiosis_fingerprint))]
+    return by_name + by_fingerprint
+
+
+def symbiosis_display_name():
+    return (symbiosis_mods[0].get("name") if symbiosis_mods else None) or symbiosis_name
+
+
+def count_mod_civics(mod_dir):
+    """Names of the civics a mod defines in common/governments/civics."""
+    civics_dir = os.path.join(mod_dir, "common", "governments", "civics")
+    names = []
+    if os.path.isdir(civics_dir):
+        for file_name in sorted(os.listdir(civics_dir)):
+            if file_name.lower().endswith(".txt"):
+                try:
+                    text = strip_script_comments(read_text_file(os.path.join(civics_dir, file_name))[0])
+                except OSError:
+                    continue
+                names += re.findall(r"^[ \t]*(civic_[A-Za-z0-9_]+)[ \t]*=[ \t]*\{", text, re.MULTILINE)
+    return names
+
+
+def scan_mod_conflicts(other_dir, mpp_dir=None):
+    """
+    Look for files in another mod that override what MPP overrides: the same defines keys, the same
+    species archetypes / trait-point variables, or files with the same name as MPP's.
+    Returns a list of human readable descriptions (empty = no conflict).
+    """
+    conflicts = []
+    for sub_dir in (os.path.join("common", "defines"), os.path.join("common", "species_archetypes")):
+        other_sub = os.path.join(other_dir, sub_dir)
+        if not os.path.isdir(other_sub):
+            continue
+        mpp_sub = os.path.join(mpp_dir, sub_dir) if mpp_dir else None
+        mpp_files = {name.lower() for name in os.listdir(mpp_sub)} if mpp_sub and os.path.isdir(mpp_sub) else set()
+        for file_name in sorted(os.listdir(other_sub)):
+            if not file_name.lower().endswith(".txt"):
+                continue
+            relative = os.path.join(sub_dir, file_name).replace("\\", "/")
+            try:
+                text = strip_script_comments(read_text_file(os.path.join(other_sub, file_name))[0])
+            except OSError:
+                continue
+            if file_name.lower() in mpp_files:
+                conflicts.append(f"{relative}: same file name as MPP's, so only one of the two files is used.")
+            if sub_dir.endswith("defines"):
+                for key in mpp_define_keys:
+                    if re.search(r"^[ \t]*%s[ \t]*=" % key, text, re.MULTILINE):
+                        conflicts.append(f"{relative}: sets {key}, which MPP also sets.")
+            else:
+                archetypes = sorted(set(re.findall(r"^[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*\{", text, re.MULTILINE)) & set(mpp_archetypes))
+                if archetypes:
+                    conflicts.append(f"{relative}: redefines the species archetype(s) {', '.join(archetypes)}, which MPP overrides.")
+                variables = [name for name in mpp_species_vars if re.search(r"^[ \t]*@%s[ \t]*=" % name, text, re.MULTILINE)]
+                if variables:
+                    conflicts.append(f"{relative}: sets @{', @'.join(variables)}, which MPP also sets.")
+    return conflicts
+
+
+## Defines & species archetypes synchronisation (MPP <-> vanilla)
+def _script_tokens(text):
+    tokens = re.findall(r'"(?:[^"\\]|\\.)*"|[{}=]|#[^\n]*|[^\s{}=#"]+', text or "")
+    return [token for token in tokens if not token.startswith("#")]
+
+
+def parse_define_entries(text):
+    """Parse a defines file -> [(block, key, value_text)] for every 'KEY = value' inside a top-level block."""
+    tokens = _script_tokens(text)
+    entries = []
+    index, count = 0, len(tokens)
+    while index < count:
+        if index + 2 < count and tokens[index + 1] == "=" and tokens[index + 2] == "{":
+            block = tokens[index]
+            index += 3
+            while index < count and tokens[index] != "}":
+                if index + 2 < count and tokens[index + 1] == "=" and tokens[index] not in ("{", "}", "="):
+                    key = tokens[index]
+                    index += 2
+                    if tokens[index] == "{":
+                        start, depth = index, 0
+                        while index < count:
+                            if tokens[index] == "{":
+                                depth += 1
+                            elif tokens[index] == "}":
+                                depth -= 1
+                            index += 1
+                            if depth == 0:
+                                break
+                        value = " ".join(tokens[start:index])
+                    else:
+                        value = tokens[index]
+                        index += 1
+                    entries.append((block, key, value))
+                else:
+                    index += 1
+            index += 1
+        else:
+            index += 1
+    return entries
+
+
+def index_define_keys(texts):
+    """{KEY: block} for every define found in the given vanilla defines texts (first occurrence wins)."""
+    index = {}
+    for text in texts:
+        for block, key, _ in parse_define_entries(text):
+            index.setdefault(key, block)
+    return index
+
+
+def set_define_value(text, key, value):
+    """Replace the value of 'KEY = value' in place (keeps indentation and comments). Returns (text, found)."""
+    pattern = re.compile(r"^([ \t]*%s[ \t]*=[ \t]*)([^\s#{}]+)" % re.escape(key), re.MULTILINE)
+    match = pattern.search(text)
+    if not match:
+        return text, False
+    return text[:match.start(2)] + str(value) + text[match.end(2):], True
+
+
+def parse_scripted_variables(text):
+    return dict(re.findall(r"^[ \t]*@([A-Za-z0-9_]+)[ \t]*=[ \t]*([^\s#]+)", text or "", re.MULTILINE))
+
+
+def set_scripted_variable(text, name, value):
+    """Replace the value of '@name = value' in place. Returns (text, found)."""
+    pattern = re.compile(r"^([ \t]*@%s[ \t]*=[ \t]*)([^\s#]+)" % re.escape(name), re.MULTILINE)
+    match = pattern.search(text)
+    if not match:
+        return text, False
+    return text[:match.start(2)] + str(value) + text[match.end(2):], True
+
+
+def render_defines(blocks, newline="\n"):
+    lines = []
+    for block, items in blocks.items():
+        if not items:
+            continue
+        lines.append(f"{block} = {{")
+        for key, value in items.items():
+            lines.append(f"\t{key} = {value}")
+        lines.append("}")
+    return newline.join(lines) + newline
+
+
+def sync_defines_text(vanilla_index, existing_text, values, default_block="NGameplay"):
+    """
+    Keep MPP's defines override minimal (only the keys MPP sets) and in the block vanilla uses.
+    'values' maps KEY -> new value (None = keep the current value). Returns (new_text, notes).
+    """
+    notes = []
+    values = {key: value for key, value in values.items() if value is not None}
+    existing_text = existing_text or ""
+    entries = parse_define_entries(existing_text)
+    current_block = {}
+    for block, key, _ in entries:
+        current_block.setdefault(key, block)
+
+    for key in list(current_block) + [key for key in values if key not in current_block]:
+        if vanilla_index and key not in vanilla_index:
+            notes.append(f"{key} was not found in the vanilla defines (renamed or removed by Paradox?).")
+
+    needs_rebuild = any(key not in current_block for key in values)
+    for key, block in current_block.items():
+        target = vanilla_index.get(key)
+        if target and target != block:
+            notes.append(f"{key} moved from {block} to {target} in vanilla; MPP's override follows it.")
+            needs_rebuild = True
+
+    if not needs_rebuild:
+        text = existing_text
+        for key, value in values.items():
+            text, _ = set_define_value(text, key, value)
+        return text, notes
+
+    blocks = {}
+    for block, key, value in entries:
+        blocks.setdefault(vanilla_index.get(key) or block, {})[key] = value
+    for key, value in values.items():
+        target = vanilla_index.get(key) or current_block.get(key) or default_block
+        for items in blocks.values():
+            items.pop(key, None)
+        blocks.setdefault(target, {})[key] = str(value)
+    newline = "\r\n" if "\r\n" in existing_text else "\n"
+    return render_defines(blocks, newline), notes
+
+
+def sync_species_text(vanilla_text, existing_text, values):
+    """
+    New MPP species archetypes = the current vanilla file (so its structure always matches the game)
+    + MPP's own @variable tweaks that differ from vanilla (e.g. robot trait points)
+    + the Flex Script values. 'values' maps variable name (without '@') -> value or None.
+    Returns (new_text, notes).
+    """
+    notes = []
+    vanilla_vars = parse_scripted_variables(vanilla_text)
+    existing_vars = parse_scripted_variables(existing_text)
+    text = vanilla_text
+    for name, value in existing_vars.items():
+        if values.get(name) is not None:
+            continue
+        if name not in vanilla_vars:
+            notes.append(f"@{name} is no longer in the vanilla species archetypes and was dropped.")
+        elif vanilla_vars[name] != value:
+            text, _ = set_scripted_variable(text, name, value)
+            notes.append(f"Kept MPP's @{name} = {value} (vanilla: {vanilla_vars[name]}).")
+    for name, value in values.items():
+        if value is None:
+            continue
+        text, found = set_scripted_variable(text, name, value)
+        if not found:
+            notes.append(f"@{name} was not found in the vanilla species archetypes (renamed by Paradox?).")
+    return text, notes
+
+
+def backup_files(paths, label="update"):
+    """
+    Copy files into <Flex Script folder>/fs_backups/<timestamp>-<label>/ before they are overwritten.
+    The backups live outside the mod folder, so they are never uploaded to the Workshop.
+    Only the newest 'backups_to_keep' backup folders are kept.
+    """
+    root = os.path.join(application_directory(), backups_folder_name)
+    target = os.path.join(root, f"{time.strftime('%Y%m%d-%H%M%S')}-{label}")
+    os.makedirs(target, exist_ok=True)
+    for path in paths:
+        if path and os.path.isfile(path):
+            shutil.copy2(path, os.path.join(target, os.path.basename(path)))
+    folders = sorted(name for name in os.listdir(root) if os.path.isdir(os.path.join(root, name)))
+    for old_folder in folders[:-backups_to_keep]:
+        shutil.rmtree(os.path.join(root, old_folder), ignore_errors=True)
+    return target
+
+
+def sync_mpp_files(van_defines, van_species, mod_defines, mod_species, define_values, species_values, make_backup=True):
+    """
+    Re-sync MPP's defines and species archetypes with the current vanilla files and apply the values.
+    - A defines file with its own name (mpp_defines.txt) stays a minimal override of MPP's keys.
+    - A defines file named like vanilla's (old MPP layout) replaces vanilla's file, so it stays a full copy.
+    - The species archetypes file is always the vanilla file plus MPP's variables.
+    Returns (changed_files, notes).
+    """
+    notes = []
+    vanilla_defines_dir = os.path.dirname(van_defines)
+    vanilla_define_texts = []
+    for file_name in sorted(os.listdir(vanilla_defines_dir)):
+        if file_name.lower().endswith(".txt"):
+            vanilla_define_texts.append(read_text_file(os.path.join(vanilla_defines_dir, file_name))[0])
+    vanilla_index = index_define_keys(vanilla_define_texts)
+
+    old_defines, defines_bom = read_text_file(mod_defines) if os.path.isfile(mod_defines) else ("", False)
+    if os.path.basename(mod_defines).lower() == os.path.basename(van_defines).lower():
+        new_defines, defines_bom = read_text_file(van_defines)
+        for key, value in define_values.items():
+            if value is None:
+                found = re.search(r"^[ \t]*%s[ \t]*=[ \t]*([^\s#{}]+)" % re.escape(key), old_defines, re.MULTILINE)
+                value = found.group(1) if found else None
+            if value is not None:
+                new_defines, found_key = set_define_value(new_defines, key, value)
+                if not found_key:
+                    notes.append(f"{key} was not found in the vanilla defines (renamed or removed by Paradox?).")
+        notes.append(f"{os.path.basename(mod_defines)} has the same name as the vanilla file, so it is kept as a full copy.")
+    else:
+        new_defines, define_notes = sync_defines_text(vanilla_index, old_defines, define_values)
+        notes += define_notes
+
+    vanilla_species, species_bom = read_text_file(van_species)
+    if os.path.isfile(mod_species):
+        old_species, species_bom = read_text_file(mod_species)
+    else:
+        old_species = ""
+    new_species, species_notes = sync_species_text(vanilla_species, old_species, species_values)
+    notes += species_notes
+
+    pending = [
+        (path, new_text, has_bom)
+        for path, old_text, new_text, has_bom in (
+            (mod_defines, old_defines, new_defines, defines_bom),
+            (mod_species, old_species, new_species, species_bom),
+        )
+        if new_text != old_text
+    ]
+    if pending and make_backup:
+        notes.append(f"Backup of the previous files: {backup_files([path for path, _, _ in pending])}")
+    changed = []
+    for path, new_text, has_bom in pending:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_text_file(path, new_text, has_bom)
+        changed.append(path)
+    return changed, notes
+
+
+def read_mpp_values(defines_path, species_path):
+    """The values currently written in MPP's files: {KEY or var name: value string}."""
+    values = {}
+    if defines_path and os.path.isfile(defines_path):
+        for _, key, value in parse_define_entries(read_text_file(defines_path)[0]):
+            if key in mpp_define_keys:
+                values.setdefault(key, value)
+    if species_path and os.path.isfile(species_path):
+        variables = parse_scripted_variables(read_text_file(species_path)[0])
+        for name in mpp_species_vars:
+            if name in variables:
+                values[name] = variables[name]
+    return values
+
+
+###########################################################################################
+
+
+
+
+
+
+ ### PATH FINDERS #########################################################################
 
 @with_history
 def find_game_folder(history=None):
@@ -379,13 +1291,15 @@ def find_game_folder(history=None):
     
    
     # Attempt to find the Stellaris directory in common paths
-    while True:   
+    while True:
         for path in common_game_paths:
+            if optional_semi_search:
+                break
             if os.path.exists(path):
-                
+
                 path = path_checker("Stellaris", path, confirmation_file)
-                if path == None: return None
-                
+                if path is None: continue   # Not a Stellaris folder: try the next candidate
+
                 
                 while True:
                     game_directory = path
@@ -510,13 +1424,15 @@ def find_mod_folder(history=None):
 
     # Attempt to find the Stellaris directory in common paths
 
-    while True:   
+    while True:
         for path in common_mod_paths:
+            if optional_semi_search:
+                break
             if os.path.exists(path):
-                
+
                 steam_mods_directory = path_checker("Stellaris MPP Mod folder", path, confirmation_key)
-                if steam_mods_directory == None: potential_path = path ; break
-                
+                if steam_mods_directory is None: potential_path = path ; continue   # Keep looking in the other libraries
+
 
                 while True:
                     mod_directory = os.path.join(steam_mods_directory, confirmation_key)
@@ -564,42 +1480,44 @@ def find_mod_folder(history=None):
                 print("But it found a folder that may have the mods with different IDs.")
                 custom_sleep(2)
                 
-                while True: 
+                while True:
 
-                    print(f"\nThis is the path FS has found: \n{path}")
-                    print("\n\nPlease provide the id of Stellaris:")
-    
-                    
+                    print(f"\nThis is the path FS has found: \n{potential_path}")
+                    print(f"\nIt has no folder named {mod_id}: MPP may not be downloaded yet, or its Workshop ID changed.")
+
+
                     prompt = input(
-                        "\n> Enter the ID - It will check if that ID is inside {path}."
-                        "\n> Press Enter / manual / cancel / 2 - Will ask for you to insert the entire MPP Mod folder entirely."
-                        "\n> retry / 3 - Will retry the fully autonomous search. (only useful if you have changed the Steam folder path"
-                        "\n\n(ID/manual/retry) Answer:  " 
-                    ).lower()
+                        f"\n> Enter the ID - If the MPP Workshop ID changed, FS will look for that ID inside {potential_path}."
+                        "\n> semi / 1 - Will initiate a semi-autonomous search for the MPP Mod folder."
+                        "\n> manual / 2 - Will ask for you to insert the Workshop content folder manually."
+                        "\n> retry / 3 - Will retry the fully autonomous search. (only useful if you have changed the Steam folder path)"
+                        "\n\n(ID/semi/manual/retry) Answer:  "
+                    ).lower().strip()
                     separator_timer(1)
-                    
-                    prompt = prompt_handler(answer, history)
-                    
-                    if prompt.strip().isdigit():
-                        potential_path = os.path.join(potential_path, prompt)
-                        path = path_checker("Steam Workshop Stellaris folder", potential_path, confirmation_key)
-                        if path == None: continue
-                            
-                        
-                        if potential_path is not None:
-                            print("### FLEX SCRIPT has found the Stellaris Mods File! ###")
+
+                    prompt = prompt_handler(prompt, history)
+
+                    if prompt.isdigit():
+                        found = resolve_mpp_directory(potential_path, expected_id=prompt)
+                        if found is None:
+                            print(f"### No MPP folder with the ID {prompt} was found in {potential_path}. ###")
                             separator_timer(2)
-                            print("Now let's automatically try checking the MPP folder...")
-                            separator_timer(2)
-                            
-                            potential_path = os.path.join(potential_path, mod_id)
-                            path = path_checker("MPP Mod folder", potential_path, "descriptor")
-                            if path == None: potential_path = path; continue
-                            
-                            print("### FLEX SCRIPT successfully found the MPP Mod folder! ###")
-                            separator_timer(2)
-                            
-                            return mod_directory
+                            continue
+
+                        print("### FLEX SCRIPT successfully found the MPP Mod folder! ###")
+                        separator_timer(2)
+                        mod_id = prompt
+                        steam_mods_directory = os.path.dirname(found)
+                        mod_directory = found
+                        return mod_directory
+
+                    elif prompt in p_manual or prompt == "2":
+                        mod_directory = insert_path_manually("Steamapps -> Workshop -> Content folder", "\"C:/Program Files (x86)/Steam/steamapps/workshop/content/", "Please ensure you have provided the correct \"Steam\" / \"steamapps/\" \"workshop/\" \"content/\" path.\nThis is not to insert the MPP's Mod path directly\nBut to point where the stellaris workshop mods are located.", confirmation_folder).strip()
+                        separator_timer(1)
+                        if mod_directory in ("cancel", None, ""):
+                            mod_directory = None
+                            continue
+                        return mod_directory
                     
                     
                     elif prompt in p_yes or prompt in p_continue or prompt in p_semi or prompt == "1":
@@ -729,12 +1647,17 @@ def find_mod_files(mod_directory, history = None):
     
     
     if fs_mode == "DEBUG": print(f"DEBUG_mod_files_0:  mod_directory:{mod_directory} // defines_name:{defines_name} // defines_mod_folder_path:{defines_mod_folder_path} // species_mod_folder_path:{species_mod_folder_path} // species_arc_name:{species_arc_name}\n\n")
-    
-    ## DETECT defines file
+
+    if not mod_directory or not os.path.isdir(mod_directory):
+        print("The MPP Mod folder is not set, so its files can't be detected.")
+        separator_timer(1)
+        return None, None
+
+    ## DETECT defines file  (current MPP names first, then a name saved earlier, then the old vanilla-named layout)
     defines_mod_name, defines_mod_folder_path = find_first_matching_file(
         "MPP Mod folder",
         mod_directory,
-        build_file_candidates(defines_mod_name, "mpp_defines.txt", defines_name, "00_defines.txt")
+        build_file_candidates("mpp_defines.txt", defines_mod_name, defines_name, "00_defines.txt")
     )
     if defines_mod_folder_path:
         # Implement logic to assign the mod files
@@ -746,7 +1669,7 @@ def find_mod_files(mod_directory, history = None):
     species_mod_arc_name, species_mod_folder_path = find_first_matching_file(
         "MPP Mod folder",
         mod_directory,
-        build_file_candidates(species_mod_arc_name, "mpp_species_archetypes.txt", species_arc_name, "00_species_archetypes.txt")
+        build_file_candidates("mpp_species_archetypes.txt", species_mod_arc_name, species_arc_name, "00_species_archetypes.txt")
     )
     if species_mod_folder_path:
         # Implement logic to assign the mod files
@@ -772,16 +1695,21 @@ def find_game_files(game_directory, history = None):
     
     
     if fs_mode == "DEBUG": print(f"DEBUG_mod_files_0:  game_directory:{game_directory} // defines_name:{defines_name} // defines_van_folder_path:{defines_van_folder_path} // species_van_folder_path:{species_van_folder_path} // species_arc_name:{species_arc_name}\n\n")
-    
-    ## DETECT 00_defines.txt
-    defines_van_folder_path = path_file_checker("Stellaris Installation", game_directory, defines_name)
+
+    if not game_directory or not os.path.isdir(game_directory):
+        print("The Stellaris installation folder is not set, so the vanilla files can't be detected.")
+        separator_timer(1)
+        return None, None
+
+    ## DETECT 00_defines.txt  (the usual place first; walking the whole game folder is slow)
+    defines_van_folder_path = vanilla_folder_or_search(game_directory, "defines", defines_name)
     if defines_van_folder_path:
         # Implement logic to assign the mod files
         if fs_mode == "DEBUG": print(f"DEBUG_mod_files_1:  game_directory:{game_directory} // defines_name:{defines_name} // defines_van_folder_path:{defines_van_folder_path} // species_van_folder_path:{species_van_folder_path} // species_arc_name:{species_arc_name}\n\n")
 
-    
+
     ## DETECT 00_species_archetypes.txt
-    species_van_folder_path = path_file_checker("Stellaris Installation", game_directory, species_arc_name)
+    species_van_folder_path = vanilla_folder_or_search(game_directory, "species_archetypes", species_arc_name)
     if species_van_folder_path:
         # Implement logic to assign the mod files
         if fs_mode == "DEBUG": print(f"DEBUG_mod_files_2:  game_directory:{game_directory} // defines_name:{defines_name} // defines_van_folder_path:{defines_van_folder_path} // species_van_folder_path:{species_van_folder_path} // species_arc_name:{species_arc_name}\n\n")
@@ -1101,7 +2029,7 @@ def path_checker(subject, path, confirmation_path):
         custom_sleep(1)
         print("\nEither you entered the wrong path or the folder is faulty.")
         custom_sleep(1)
-        print("\nCheck your folders again and the path you provided to make sure you're entering the right {subject} folder...")
+        print(f"\nCheck your folders again and the path you provided to make sure you're entering the right {subject} folder...")
         separator_btimer(3,1)
         return None
     
@@ -1124,6 +2052,16 @@ def path_file_checker(subject, path, confirmation_path):
     print("\nEither the path is incorrect or the specific file/folder is missing.")
     separator_btimer(3,1)
     return None
+
+
+def vanilla_folder_or_search(game_dir, common_sub_folder, file_name):
+    """Return the folder that holds a vanilla file: <game>/common/<sub folder> if it is there, else search."""
+    usual_folder = os.path.join(game_dir, "common", common_sub_folder)
+    if os.path.isfile(os.path.join(usual_folder, file_name)):
+        print(f"\nFound {file_name} within {usual_folder}")
+        separator_timer(1)
+        return usual_folder
+    return path_file_checker("Stellaris Installation", game_dir, file_name)
 
 
 def build_file_candidates(*file_names):
@@ -1247,7 +2185,8 @@ def generate_game_paths():
         "/SteamLibrary/steamapps/common/Stellaris/"
     ]
 
-    common_game_paths = []
+    # Steam's own library list (libraryfolders.vdf) comes first: it also covers custom library folders
+    common_game_paths = steam_library_game_paths()
 
     # Generate full paths for each combination of drive letter and path pattern
     for letter in drive_letters:
@@ -1255,7 +2194,7 @@ def generate_game_paths():
             path = f"{letter}:{pattern}"
             common_game_paths.append(path)
 
-    return common_game_paths    
+    return unique_paths(common_game_paths)
 
 # # Example usage
 # common_game_paths = generate_game_paths()
@@ -1283,7 +2222,8 @@ def generate_mod_paths(stellaris_id, mod_id):
         f"/SteamLibrary/steamapps/workshop/content/{stellaris_id}/",  # Default on separate drives
         # Add more custom patterns if you have specific ones in mind
     ]
-    common_mod_paths = []
+    # Steam's own library list (libraryfolders.vdf) comes first: it also covers custom library folders
+    common_mod_paths = workshop_content_dirs(stellaris_id)
 
     # Generate full paths for each combination of drive letter and mod path pattern
     for letter in drive_letters:
@@ -1291,7 +2231,7 @@ def generate_mod_paths(stellaris_id, mod_id):
             path = f"{letter}:{pattern}"
             common_mod_paths.append(path)
 
-    return common_mod_paths
+    return unique_paths(common_mod_paths)
 
 
 
@@ -1532,9 +2472,9 @@ def primary_path_question(subject, semi_description, history):
 ## IF FS FAILS TO DETECT THE PATH AUTONOMOUSLY 
 def secondary_path_question(subject, semi_description, history):
     
-    print("Would you like to follow a semi-autonomous way starting by searching a specific drive for the {subject} path or do you want to insert it manually?")
+    print(f"Would you like to follow a semi-autonomous way starting by searching a specific drive for the {subject} path or do you want to insert it manually?")
     path_conf = input(
-        "\n> semi / 1 - Will initiate a semi-autonomous search for the Stellaris folder. \n  {semi_description}."
+        f"\n> semi / 1 - Will initiate a semi-autonomous search for the {subject} folder. \n  {semi_description}."
         "\n> manual / 2 - Will ask for you to insert the path manually."
         "\n> retry / 3 - Will retry the fully autonomous search. \n  (only useful if you have changed installation folder path)"
         "\n\n(semi/manual/retry) Your answer:  " 
@@ -1643,21 +2583,23 @@ def set_default_values(mode="vanilla"):
 
 def modify_value_in_file(file_path, key, new_value):
     """
-    Search for a specific key in the file and update its value.
+    Set "KEY = value" (defines) or "@variable = value" (species archetypes) in a Paradox script file.
+    Only the value changes: indentation, comments, line endings and encoding are kept.
+    Returns True if the key was found.
     """
-    with open(file_path, 'r') as file:
-        content = file.read()
-
-    # Look for the pattern (e.g., "@machine_trait_points =") and replace its value
-    lines = content.split("\n")
-    for index, line in enumerate(lines):
-        if key in line:
-            lines[index] = f"{key} = {new_value}"
-            break
-
-    # Save modified content
-    with open(file_path, 'w') as file:
-        file.write("\n".join(lines))
+    if new_value is None:
+        return False
+    text, has_bom = read_text_file(file_path)
+    if key.startswith("@"):
+        new_text, found = set_scripted_variable(text, key[1:], new_value)
+    else:
+        new_text, found = set_define_value(text, key, new_value)
+    if not found:
+        print(f"Warning: '{key}' was not found in {file_path}; that value was not changed.")
+        return False
+    if new_text != text:
+        write_text_file(file_path, new_text, has_bom)
+    return True
 
 
 
@@ -1696,15 +2638,20 @@ def modify_mod_files_custom():
     # defines_path = os.path.join(mod_path, "common", "defines", "00_defines.txt")
     # species_path = os.path.join(mod_path, "common", "species_archetypes", "00_species_archetypes.txt")
     
+    global ethos_max_points, civic_points_base, machine_trait_points
+    global machine_max_traits, species_trait_points, species_max_traits
+
     define_mod_files_path()
-    
+
     # Gather user input for customization
-    ethos_max_points = int(input("Enter number of ETHOS_MAX_POINTS (vanilla is 3).\n\nValue: "))
-    civic_points_base = int(input("\nEnter number of GOVERNMENT_CIVIC_POINTS_BASE (vanilla is 2).\n\nValue: "))
-    machine_trait_points = int(input("\nEnter number of machine_trait_points (vanilla is 1).\n\nValue: "))
-    machine_max_traits = int(input("\nEnter number of machine_max_traits (vanilla is 5).\n\nValue: "))
-    species_trait_points = int(input("\nEnter number of species_trait_points (vanilla is 2).\n\nValue: "))
-    species_max_traits = int(input("\nEnter number of species_max_traits (vanilla is 5).\n\nValue: "))
+    civic_hint = symbiosis_civic_hint(civic_points_base or set_default_values("standard")["GOVERNMENT_CIVIC_POINTS_BASE"])
+    ethos_max_points = ask_whole_number("Enter number of ETHOS_MAX_POINTS (vanilla is 3).\n\nValue: ")
+    civic_points_base = ask_whole_number("\nEnter number of GOVERNMENT_CIVIC_POINTS_BASE (vanilla is 2)."
+                                         + (f"\n{civic_hint}" if civic_hint else "") + "\n\nValue: ")
+    machine_trait_points = ask_whole_number("\nEnter number of machine_trait_points (vanilla is 1).\n\nValue: ")
+    machine_max_traits = ask_whole_number("\nEnter number of machine_max_traits (vanilla is 5).\n\nValue: ")
+    species_trait_points = ask_whole_number("\nEnter number of species_trait_points (vanilla is 2).\n\nValue: ")
+    species_max_traits = ask_whole_number("\nEnter number of species_max_traits (vanilla is 5).\n\nValue: ")
     
     # Modify 00_defines.txt
     modify_value_in_file(defines_mod_file_path, "ETHOS_MAX_POINTS", ethos_max_points)
@@ -1771,29 +2718,53 @@ def display_customization_header():
 
     
 def display_values_table():
-    print("Vanilla Values:")
-    print("- ETHOS_MAX_POINTS: 3")
-    print("- GOVERNMENT_CIVIC_POINTS_BASE: 2")
-    print("- Machine Trait Points: 1")
-    print("- Biological Trait Points: 2")
-    print("- Max Machine Traits: 5")
-    print("- Max Biological Traits: 5")
+    # Printed from set_default_values(), so the table always shows exactly what each preset applies
+    titles = (("vanilla", "Vanilla Values:"),
+              ("standard", "\nStandard (Mod Default Preset) Values:"),
+              ("beast", "\nBEAST (Mod Default Preset) Values:"))
+    for mode, title in titles:
+        values = set_default_values(mode)
+        print(title)
+        print(f"- ETHOS_MAX_POINTS: {values['ETHOS_MAX_POINTS']}")
+        print(f"- GOVERNMENT_CIVIC_POINTS_BASE: {values['GOVERNMENT_CIVIC_POINTS_BASE']}")
+        print(f"- Machine Trait Points: {values['machine_trait_points']}")
+        print(f"- Biological Trait Points: {values['species_trait_points']}")
+        print(f"- Max Machine Traits: {values['machine_max_traits']}")
+        print(f"- Max Biological Traits: {values['species_max_traits']}")
 
-    print("\nStandard (Mod Default Preset) Values:")
-    print("- ETHOS_MAX_POINTS: 5")
-    print("- GOVERNMENT_CIVIC_POINTS_BASE: 5")
-    print("- Machine Trait Points: 4")
-    print("- Biological Trait Points: 5")
-    print("- Max Machine Traits: 8")
-    print("- Max Biological Traits: 8")
-    
-    print("\nBEAST (Mod Default Preset) Values:")
-    print("- ETHOS_MAX_POINTS: 6")
-    print("- GOVERNMENT_CIVIC_POINTS_BASE: 6")
-    print("- Machine Trait Points: 5")
-    print("- Biological Trait Points: 6")
-    print("- Max Machine Traits: 9")
-    print("- Max Biological Traits: 8")
+    civic_hint = symbiosis_civic_hint(civic_points_base or set_default_values("standard")["GOVERNMENT_CIVIC_POINTS_BASE"])
+    if civic_hint:
+        print(f"\n{civic_hint}")
+
+
+def ask_whole_number(prompt_text, minimum=0):
+    """Ask until the user types a whole number >= minimum."""
+    while True:
+        raw_value = input(prompt_text).strip()
+        try:
+            value = int(raw_value)
+            if value >= minimum:
+                return value
+        except ValueError:
+            pass
+        print(f"Please enter a whole number ({minimum} or more).")
+
+
+def symbiosis_civic_hint(current_civic_points):
+    """Suggestion shown in the customization menu when Stellar Symbiosis is installed."""
+    if not symbiosis_mods:
+        return None
+    civics = []
+    for mod in symbiosis_mods:
+        civics = civics or count_mod_civics(mod["path"])
+    civic_text = f"{len(civics)} new civics" if civics else "new civics"
+    try:
+        suggestion = int(current_civic_points) + 1
+    except (TypeError, ValueError):
+        suggestion = None
+    hint = (f"TIP: {symbiosis_display_name()} is installed and adds {civic_text} (e.g. Corporate Security State). "
+            "Consider +1 GOVERNMENT_CIVIC_POINTS_BASE")
+    return hint + (f" (e.g. {current_civic_points} -> {suggestion})." if suggestion else ".")
 
     
     
@@ -1812,8 +2783,15 @@ def display_values_table():
 ### LOADING AND SAVING METHODS  ####################################################
 
 
+def settings_file_path():
+    """fs_settings.json always lives next to flexScript.exe / flexScript.py (also when started from elsewhere)."""
+    return os.path.join(application_directory(), "fs_settings.json")
+
+
 ## Saving...
-def save_settings():
+def save_settings(verbose=True):
+    global flex_v
+    flex_v = flex_ab_v   # The file is (re)written in this version's format
     settings = {
         "stellaris_id": stellaris_id,
         "mod_id": mod_id,
@@ -1844,20 +2822,40 @@ def save_settings():
         "machine_max_traits": machine_max_traits,
         "species_trait_points": species_trait_points,
         "species_max_traits": species_max_traits,
-        "virgin": virgin
+        "virgin": virgin,
+        # Added in v2.2.0 (older Flex Script versions simply ignore these keys)
+        "last_seen_stellaris_v": last_seen_stellaris_v,
+        "auto_update_on_game_change": auto_update_on_game_change,
+        "check_workshop_updates": check_workshop_updates,
+        "mpp_local_timeupdated": mpp_local_timeupdated,
+        "symbiosis_directory": symbiosis_directory
     }
 
-    with open('fs_settings.json', 'w') as f:
+    path = settings_file_path()
+    tmp_path = path + ".fstmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
         json.dump(settings, f, indent=4)
-    
-    separator_timer(0)
-    print("Settings saved successfully!")
-    separator_timer(2)
+    os.replace(tmp_path, path)
+
+    if verbose:
+        separator_timer(0)
+        print("Settings saved successfully!")
+        separator_timer(2)
+
+
+def _settings_int(value):
+    """Customization values must be whole numbers; anything else counts as 'not set'."""
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 ## Loading...
-def load_settings():
-    global stellaris_id, mod_id, fs_set_st_v, flex_v, mod_v 
+def load_settings(verbose=True):
+    global stellaris_id, mod_id, fs_set_st_v, flex_v, mod_v
     global game_directory, steam_mods_directory, mod_directory
     global defines_van_file_path, species_van_file_path
     global defines_mod_file_path, species_mod_file_path
@@ -1868,17 +2866,22 @@ def load_settings():
     global auto_update_enabled
     global ethos_max_points, civic_points_base, machine_trait_points
     global machine_max_traits, species_trait_points, species_max_traits
-    
+    global last_seen_stellaris_v, auto_update_on_game_change, check_workshop_updates
+    global mpp_local_timeupdated, symbiosis_directory
+
     global flex_ab_v
 
     try:
-        with open('fs_settings.json', 'r') as f:
+        with open(settings_file_path(), 'r', encoding='utf-8-sig') as f:
             settings = json.load(f)
+        if not isinstance(settings, dict):
+            raise ValueError("fs_settings.json does not contain a JSON object")
 
-        stellaris_id = settings.get("stellaris_id")
-        mod_id = settings.get("mod_id")
-        flex_v = settings.get("flex_v")
-        mod_v = settings.get("mod_v")
+        # Missing keys keep this version's defaults instead of becoming None
+        stellaris_id = str(settings.get("stellaris_id") or stellaris_id)
+        mod_id = str(settings.get("mod_id") or mod_id)
+        flex_v = settings.get("flex_v") or flex_ab_v
+        mod_v = settings.get("mod_v") or mod_v
         fs_set_st_v = settings.get("fs_designed_to_stellaris_v")
         defines_name = settings.get("defines_name") or defines_name
         species_arc_name = settings.get("species_arc_name") or species_arc_name
@@ -1895,47 +2898,43 @@ def load_settings():
         species_van_folder_path = settings.get("species_van_folder_path")
         defines_mod_folder_path = settings.get("defines_mod_folder_path")
         species_mod_folder_path = settings.get("species_mod_folder_path")
-        fs_mode = settings.get("fs_mode")  # Default to 'NORMAL' if not set
-        auto_update_enabled = settings.get("auto_update_enabled")
-        previous_fs_mode = settings.get("previous_fs_mode", "NORMAL")
-        ethos_max_points = settings.get("ethos_max_points")
-        civic_points_base = settings.get("civic_points_base")
-        machine_trait_points = settings.get("machine_trait_points")
-        machine_max_traits = settings.get("machine_max_traits")
-        species_trait_points = settings.get("species_trait_points")
-        species_max_traits = settings.get("species_max_traits")
-        virgin = settings.get("virgin")
-        
-        if flex_ab_v != flex_v:
-            print_sep("## WARNING! SETTINGS FILES NOT BUILT FOR THIS FS VERSION!", 3)
-            print(f"The fs_settings.json file you have was built for Flex Script v{flex_v}.")
-            print(f"\nthis Flex Script is version {flex_ab_v}!")
-        
+        fs_mode = settings.get("fs_mode") if settings.get("fs_mode") in valid_fs_modes else "NORMAL"
+        auto_update_enabled = bool(settings.get("auto_update_enabled", False))
+        previous_fs_mode = settings.get("previous_fs_mode") if settings.get("previous_fs_mode") in valid_fs_modes else "NORMAL"
+        ethos_max_points = _settings_int(settings.get("ethos_max_points"))
+        civic_points_base = _settings_int(settings.get("civic_points_base"))
+        machine_trait_points = _settings_int(settings.get("machine_trait_points"))
+        machine_max_traits = _settings_int(settings.get("machine_max_traits"))
+        species_trait_points = _settings_int(settings.get("species_trait_points"))
+        species_max_traits = _settings_int(settings.get("species_max_traits"))
+        virgin = bool(settings.get("virgin", False))
+        last_seen_stellaris_v = settings.get("last_seen_stellaris_v")
+        auto_update_on_game_change = bool(settings.get("auto_update_on_game_change", True))
+        check_workshop_updates = bool(settings.get("check_workshop_updates", True))
+        mpp_local_timeupdated = _settings_int(settings.get("mpp_local_timeupdated"))
+        symbiosis_directory = settings.get("symbiosis_directory") or None
+
+        if flex_ab_v != flex_v and verbose:
+            print_sep("## NOTE: THESE SETTINGS WERE SAVED BY ANOTHER FS VERSION", 2)
+            print(f"The fs_settings.json file you have was saved by Flex Script v{flex_v}.")
+            print(f"This Flex Script is version {flex_ab_v}; the file will be upgraded the next time it is saved.")
+        return True
 
     except FileNotFoundError:
         # File doesn't exist, settings will remain at their default values
-        pass
-    except json.JSONDecodeError:
-        separator_timer(0)
-        print("Error reading the settings file. It might be corrupted.")
-        separator_timer(2)
+        return False
+    except (ValueError, OSError) as error:
+        print(f"Error reading the settings file. It might be corrupted.\n{error}")
+        if verbose:
+            separator_timer(2)
+        return False
 
 
 def is_settings_present():
     global fs_settings_present
 
-    # Check if the script is running as a frozen executable (e.g., .exe file)
-    if getattr(sys, 'frozen', False):
-        script_dir = os.path.dirname(sys.executable)
-    else:
-        # Otherwise, it's a regular Python script
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    # Construct the full path to the settings file
-    settings_path = os.path.join(script_dir, 'fs_settings.json')
-
-    # Check if the settings file exists
-    fs_settings_present = os.path.isfile(settings_path)
+    # The settings file lives next to the executable / script (see settings_file_path)
+    fs_settings_present = os.path.isfile(settings_file_path())
 
     
 
@@ -1985,7 +2984,7 @@ def check_if_any_custom_is_none():
     is_any_custom_none = any(var is None for var in variables)
     is_any_custom_zero = any(var == 0 for var in variables)
     
-    if is_any_custom_zero: is_any_custom_none == True
+    if is_any_custom_zero: is_any_custom_none = True   # A zero value is treated like a missing one
     
     if is_any_custom_none or is_any_custom_zero:
         if fs_mode == "DEBUG": print("DEBUG:  At least one variable is None or Zero")
@@ -2036,88 +3035,137 @@ def change_fs_mode():
         else:
             print("Invalid mode. Please enter a valid mode.")
     separator_timer(2)
-    settings_menu()  # Return to settings menu
+    # The settings menu loop shows itself again after this returns
 
 
 def update_stellaris_id():
     global stellaris_id
     print("\nCurrent Stellaris Game ID:", stellaris_id)
-    new_id = input("Enter new Stellaris Game ID: ").strip()
-    stellaris_id = new_id
-    print("Stellaris Game ID updated to:", stellaris_id)
-    settings_menu()  # Return to settings menu
+    new_id = input("Enter new Stellaris Game ID (empty keeps the current one): ").strip()
+    if new_id.isdigit():
+        stellaris_id = new_id
+        print("Stellaris Game ID updated to:", stellaris_id)
+    else:
+        print("Stellaris Game ID not changed (IDs are numbers only).")
 
 
 def update_mod_id():
     global mod_id
     print("\nCurrent Mod ID:", mod_id)
-    new_id = input("Enter new Mod ID: ").strip()
-    mod_id = new_id
-    print("Mod ID updated to:", mod_id)
-    settings_menu()  # Return to settings menu
+    new_id = input("Enter new Mod ID (empty keeps the current one): ").strip()
+    if new_id.isdigit():
+        mod_id = new_id
+        print("Mod ID updated to:", mod_id)
+    else:
+        print("Mod ID not changed (IDs are numbers only).")
 
 
 def toggle_auto_update():
     global auto_update_enabled
     print("\nAuto-Update is currently", "Enabled" if auto_update_enabled else "Disabled")
-    choice = input("Do you want to toggle Auto-Update? (yes/no): ").lower()
-    if choice in ["yes", "y"]:
+    choice = input("Do you want to toggle Auto-Update? (yes/no): ").lower().strip()
+    if choice in p_yes:
         auto_update_enabled = not auto_update_enabled
         print("Auto-Update", "Enabled" if auto_update_enabled else "Disabled")
-    settings_menu()  # Return to settings menu
-    
-    
-def update_mod_files():
+        save_settings()
+
+
+def toggle_setting(label, current_value):
+    """Ask whether to flip an on/off setting. Returns the (possibly new) value."""
+    print(f"\n{label} is currently", "Enabled" if current_value else "Disabled")
+    choice = input("Do you want to toggle it? (yes/no): ").lower().strip()
+    if choice in p_yes:
+        current_value = not current_value
+        print(label, "Enabled" if current_value else "Disabled")
+    return current_value
+
+
+def update_symbiosis_directory():
+    global symbiosis_directory
+    print(f"\nFlex Script finds {symbiosis_name} automatically: by its name (also the old"
+          f" \"Stellar Symbiosis\") or by its {symbiosis_fingerprint} file.")
+    print(f"Current manual folder: {symbiosis_directory or 'none (automatic detection)'}")
+    new_path = input("Enter the folder that holds its descriptor.mod (empty = automatic detection): ").strip().strip('"')
+    if not new_path:
+        symbiosis_directory = None
+        print("Using automatic detection.")
+    elif os.path.isfile(os.path.join(new_path, "descriptor.mod")):
+        symbiosis_directory = replace_slashes(new_path)
+        print(f"{symbiosis_name} folder set to: {symbiosis_directory}")
+    else:
+        print("That folder has no descriptor.mod; nothing changed.")
+        return
+    save_settings()
+
+
+def current_define_values():
+    return {"ETHOS_MAX_POINTS": ethos_max_points, "GOVERNMENT_CIVIC_POINTS_BASE": civic_points_base}
+
+
+def current_species_values():
+    return {
+        "machine_trait_points": machine_trait_points,
+        "machine_max_traits": machine_max_traits,
+        "species_trait_points": species_trait_points,
+        "species_max_traits": species_max_traits,
+    }
+
+
+def update_mod_files(confirm=True):
+    """
+    Re-sync MPP's defines / species archetypes files with the current vanilla files and apply the
+    Flex Script values. Returns True when the files are up to date.
+    """
     global mod_update_ready
     print_sep("### Updating Mod Files ###", 2)
-    
-    if not auto_update_enabled:
-        print("This process will copy the vanilla '00_defines.txt' and '00_species_archetypes.txt'"
-              "\nfiles from the Stellaris installation directory. It then pastes them into the"
-              "\nmod's respective folders, overwriting the existing mod files. After this,"
-              "\na 'find and replace' operation updates the files with the values you've customized"
-              "\nthrough Flex Script."
-              "\n\nEssentially, this ensures that the mod files contain exactly what's in the"
-              "\nvanilla files, plus your customizations."
+
+    if confirm and not auto_update_enabled:
+        print("This process rebuilds MPP's override files from the current Stellaris files:"
+              f"\n- '{species_arc_name}' is copied from the game and gets MPP's trait points/max traits"
+              "\n  (MPP's other tweaks, such as robot trait points, are kept);"
+              "\n- MPP's defines override keeps only the keys MPP changes (ethics and civic points),"
+              "\n  checked against the current vanilla defines."
+              "\nThen the values you've customized through Flex Script are applied."
+              f"\nThe previous files are backed up in the '{backups_folder_name}' folder next to Flex Script."
               "\n\nAre you sure you want to continue?"
               "\n\n")
-        proceed_confirmation(history=None)
+        if proceed_confirmation(history=None) == "cancel":
+            print_sep("Update cancelled. No files were changed.", 1)
+            return False
         separator_timer(2)
 
     # Check if the necessary file paths are available
     if not all([defines_van_file_path, species_van_file_path, defines_mod_file_path, species_mod_file_path]):
         print_sep("Error: Necessary file paths are not set.", 2)
         separator_timer(1)
-        return
+        return False
 
     # Check if vanilla files exist
     if not os.path.exists(defines_van_file_path) or not os.path.exists(species_van_file_path):
         print_sep("Error: Vanilla files not found.", 2)
         separator_timer(1)
-        return
+        return False
 
     try:
-        # Copy vanilla files to mod directory
-        shutil.copy(defines_van_file_path, defines_mod_file_path)
-        shutil.copy(species_van_file_path, species_mod_file_path)
-        print("Vanilla files copied to mod directory.", 2)
-
-        # Update the mod files with current customizations
-        # Assuming modify_value_in_file function exists and works as intended
-        modify_value_in_file(defines_mod_file_path, "ETHOS_MAX_POINTS", ethos_max_points)
-        modify_value_in_file(defines_mod_file_path, "GOVERNMENT_CIVIC_POINTS_BASE", civic_points_base)
-        modify_value_in_file(species_mod_file_path, "@machine_trait_points", machine_trait_points)
-        modify_value_in_file(species_mod_file_path, "@machine_max_traits", machine_max_traits)
-        modify_value_in_file(species_mod_file_path, "@species_trait_points", species_trait_points)
-        modify_value_in_file(species_mod_file_path, "@species_max_traits", species_max_traits)
-
-        print_sep("Mod files updated with current customization values.", 2)
-        separator_timer(2)
+        changed, notes = sync_mpp_files(
+            defines_van_file_path, species_van_file_path,
+            defines_mod_file_path, species_mod_file_path,
+            current_define_values(), current_species_values(),
+        )
+        for note in notes:
+            print(f" - {note}")
+        if changed:
+            print_sep("Mod files re-synced with vanilla and updated with the current customization values:\n  "
+                      + "\n  ".join(changed), 2)
+        else:
+            print_sep("Mod files were already in sync with vanilla and your customization values.", 2)
         mod_update_ready = True
-    
+        return True
+
     except Exception as e:
         print(f"An error occurred while updating mod files: {e}")
         separator_timer(2)
+        return False
 
 
 def application_directory():
@@ -2177,18 +3225,52 @@ def upload_mod_to_steam():
 
     print_sep("### Uploading Mod to Steam ###", 2)
 
+    # Safety: the content folder must be the MPP folder itself. Uploading the Workshop "content/281990"
+    # folder above it would push every subscribed mod into MPP's Workshop item.
+    if not is_mpp_directory(mod_directory):
+        resolved = resolve_mpp_directory(mod_directory)
+        if resolved is None:
+            print_sep(f"Upload stopped: \"{mod_directory}\" is not the MPP mod folder "
+                      f"(it needs a descriptor.mod with remote_file_id=\"{mod_id}\").", 3)
+            return
+        mod_directory = resolved
+
+    # Safety: show which values are about to be published
+    published_values = read_mpp_values(defines_mod_file_path, species_mod_file_path)
+    standard = set_default_values("standard")
+    standard_values = {
+        "ETHOS_MAX_POINTS": standard["ETHOS_MAX_POINTS"],
+        "GOVERNMENT_CIVIC_POINTS_BASE": standard["GOVERNMENT_CIVIC_POINTS_BASE"],
+        "machine_trait_points": standard["machine_trait_points"],
+        "machine_max_traits": standard["machine_max_traits"],
+        "species_trait_points": standard["species_trait_points"],
+        "species_max_traits": standard["species_max_traits"],
+    }
+    print(f"Content folder: {mod_directory}")
+    print("Values in the files that will be uploaded:")
+    for key, standard_value in standard_values.items():
+        value = published_values.get(key, "?")
+        marker = "" if str(value) == str(standard_value) else f"   <- 'standard' preset is {standard_value}"
+        print(f"  {key} = {value}{marker}")
+    if any(str(published_values.get(key)) != str(value) for key, value in standard_values.items()):
+        print("\nWARNING: these are not the 'standard' preset values that MPP is usually published with.")
+    if proceed_confirmation(history=None) == "cancel":
+        print_sep("Upload cancelled.", 1)
+        return
+
     steam_user = os.environ.get("STEAM_USERNAME") or input("Enter Steam username: ").strip()
     if not steam_user:
         print_sep("Steam username is required before uploading.", 2)
         return
 
+    game_support = supported_version_for(read_game_version(game_directory)) or f"v{stellaris_v}"
     description = read_workshop_text_file(
         workshop_description_name,
         "Updated for the current Stellaris version via Flex Script."
     )
     changenote = read_workshop_text_file(
         workshop_changenote_name,
-        "Updated for Stellaris 4.4.* and refreshed species archetype overrides."
+        f"Updated for Stellaris {game_support} and refreshed species archetype overrides."
     )
     vdf_path = os.path.join(application_directory(), "workshop_build.vdf")
     steamcmd_path = os.environ.get("STEAMCMD_PATH", "steamcmd")
@@ -2214,7 +3296,7 @@ def upload_mod_to_steam():
         print(f"Steam upload failed: {e}")
 
 def prepare_for_server_clients():
-    global fs_mode, auto_update_enabled
+    global fs_mode, auto_update_enabled, previous_fs_mode
 
     print("\n##############################################")
     print("#       Preparing for Server Clients         #")
@@ -2230,13 +3312,15 @@ def prepare_for_server_clients():
 
     # Confirmation to proceed
     proceed = proceed_confirmation(history=None)
-    if proceed not in p_yes or proceed not in p_continue:
+    if proceed == "cancel":
         print_sep("Process cancelled. Returning to the previous menu.", 2)
         return
     separator_timer(3)
 
     # Set fs_mode to SERVER and enable auto-update
     original_fs_mode = fs_mode
+    if fs_mode != "SERVER":
+        previous_fs_mode = fs_mode   # "Deactivate SERVER Mode" goes back to this mode
     fs_mode = "SERVER"
     auto_update_enabled = True
 
@@ -2278,7 +3362,7 @@ def reset_settings_to_default():
     global game_directory, steam_mods_directory, mod_directory, defines_van_file_path, species_van_file_path
     global defines_mod_file_path, species_mod_file_path, ethos_max_points, civic_points_base, machine_trait_points
     global machine_max_traits, species_trait_points, species_max_traits, fs_mode
-    global defines_mod_name, species_mod_arc_name
+    global defines_mod_name, species_mod_arc_name, symbiosis_directory
 
     # Resetting all relevant variables to their initial default values
     game_directory = None
@@ -2290,6 +3374,7 @@ def reset_settings_to_default():
     species_mod_file_path = None
     defines_mod_name = None
     species_mod_arc_name = None
+    symbiosis_directory = None
     ethos_max_points = None
     civic_points_base = None
     machine_trait_points = None
@@ -2339,6 +3424,322 @@ def update_st_confirmation_key():
 
 
 
+### UPDATE AWARENESS: GAME VERSION, WORKSHOP & STELLAR SYMBIOSIS  ##################
+
+
+def mpp_descriptor_paths():
+    """MPP's own descriptor.mod plus the launcher's copy in Documents/.../mod/ugc_<id>.mod (if present)."""
+    paths = []
+    if mod_directory:
+        paths.append(os.path.join(mod_directory, "descriptor.mod"))
+    user_dir = stellaris_user_directory(game_directory)
+    if user_dir:
+        paths.append(os.path.join(user_dir, "mod", f"ugc_{mod_id}.mod"))
+    return [path for path in paths if os.path.isfile(path)]
+
+
+def game_update_state():
+    """Compare the installed Stellaris version with the last run and with MPP's supported_version."""
+    game_version = read_game_version(game_directory)
+    descriptor_path = os.path.join(mod_directory, "descriptor.mod") if mod_directory else None
+    supported = read_descriptor(descriptor_path).get("supported_version") if descriptor_path else None
+    changed = bool(game_version and last_seen_stellaris_v and version_key(last_seen_stellaris_v) != version_key(game_version))
+    outdated = bool(game_version and supported and not supported_version_matches(supported, game_version))
+    return {
+        "game_version": game_version,
+        "previous": last_seen_stellaris_v,
+        "supported": supported,
+        "changed": changed,
+        "outdated": outdated,
+    }
+
+
+def describe_game_update_state(state):
+    lines = [f"Stellaris version: {state['game_version'] or 'unknown (launcher-settings.json not readable)'}"
+             f"  (last run: {state['previous'] or 'not recorded yet'})",
+             f"MPP supported_version: {state['supported'] or 'unknown'}"]
+    if state["changed"]:
+        lines.append(f"-> Stellaris was updated from {state['previous']} to {state['game_version']}.")
+    if state["outdated"]:
+        lines.append(f"-> MPP's descriptor does not cover {state['game_version']} yet.")
+    return lines
+
+
+def editable_symbiosis_descriptors():
+    """Descriptors of the Stellar Symbiosis copies that are edited locally (Workshop downloads are skipped)."""
+    paths = []
+    for mod in symbiosis_mods:
+        if mod.get("source") != "workshop":
+            paths += mod.get("descriptors", [])
+    return unique_paths(paths)
+
+
+def apply_game_update(game_version, interactive=True):
+    """
+    Re-sync MPP with the new vanilla files and bump supported_version in MPP's (and Stellar Symbiosis')
+    descriptors. Returns True on success.
+    """
+    if interactive:
+        synced = update_mod_files(confirm=False)
+    else:
+        synced = False
+        try:
+            changed, notes = sync_mpp_files(
+                defines_van_file_path, species_van_file_path,
+                defines_mod_file_path, species_mod_file_path,
+                current_define_values(), current_species_values(),
+            )
+            for note in notes:
+                print(f" - {note}")
+            print("MPP files re-synced with vanilla:" if changed else "MPP files were already in sync with vanilla.")
+            for path in changed:
+                print(f"   {path}")
+            synced = True
+        except Exception as error:
+            print(f"ERROR while re-syncing MPP: {error}")
+    if not synced:
+        return False
+
+    for label, paths in (("MPP", mpp_descriptor_paths()), (symbiosis_display_name(), editable_symbiosis_descriptors())):
+        try:
+            for path, old_value, new_value in bump_descriptors(paths, game_version):
+                print(f"{label}: supported_version {old_value or '(none)'} -> {new_value} in {path}")
+        except OSError as error:
+            print(f"{label}: could not update supported_version: {error}")
+    return True
+
+
+def check_game_update(interactive=True, force=False):
+    """
+    Detect a Stellaris version change (launcher-settings.json -> rawVersion) and, when enabled, re-sync MPP
+    automatically. Returns True if MPP was re-synced.
+    """
+    global last_seen_stellaris_v
+    state = game_update_state()
+    for line in describe_game_update_state(state):
+        print(line)
+    if not state["game_version"]:
+        return False
+
+    needs_update = force or state["changed"] or state["outdated"]
+    if not needs_update:
+        last_seen_stellaris_v = state["game_version"]
+        return False
+    if interactive and not auto_update_on_game_change and not force:
+        # The SETTINGS toggle only applies to the interactive start; --auto is an explicit request
+        print("Automatic re-sync on game updates is disabled (SETTINGS). Run UPDATE (6) to re-sync MPP manually.")
+        return False
+    if not all([defines_van_file_path, species_van_file_path, defines_mod_file_path, species_mod_file_path]):
+        print("MPP can't be re-synced automatically: the vanilla or MPP file paths are not known yet.")
+        return False
+
+    print(f"### Re-syncing MPP with Stellaris {state['game_version']} ###")
+    if apply_game_update(state["game_version"], interactive=interactive):
+        last_seen_stellaris_v = state["game_version"]
+        return True
+    return False
+
+
+def check_mpp_workshop_update(online=None):
+    """Tell the user when Steam has a newer MPP than the local copy. Returns the status dict."""
+    global mpp_local_timeupdated
+    online = check_workshop_updates if online is None else online
+    status = workshop_item_status(mod_id, mod_directory, stellaris_id, online=online)
+    for line in describe_workshop_status("MPP (Steam Workshop)", status, online):
+        print(line)
+    if status["local"] and mpp_local_timeupdated and status["local"] != mpp_local_timeupdated:
+        print("   Steam downloaded a new MPP version since the last run. If you use your own values,")
+        print("   run UPDATE (6) so Flex Script applies them again.")
+    if status["local"]:
+        mpp_local_timeupdated = status["local"]
+    return status
+
+
+def detect_symbiosis(report=True, online=None):
+    """Find the companion mod (ex "Stellar Symbiosis"), check its supported_version, Workshop state and conflicts with MPP."""
+    global symbiosis_mods
+    online = check_workshop_updates if online is None else online
+    user_dir = stellaris_user_directory(game_directory)
+    mods = discover_mods(user_dir, workshop_content_dirs(stellaris_id))
+    found = find_symbiosis_mods(mods)
+    if symbiosis_directory and os.path.isfile(os.path.join(symbiosis_directory, "descriptor.mod")):
+        manual_info = read_descriptor(os.path.join(symbiosis_directory, "descriptor.mod"))
+        manual = dict(manual_info, path=symbiosis_directory, source="manual",
+                      descriptors=[os.path.join(symbiosis_directory, "descriptor.mod")])
+        found = [manual] + [mod for mod in found if not same_path(mod["path"], symbiosis_directory)]
+    symbiosis_mods = found
+    if not report:
+        return found
+
+    if not found:
+        print(f"{symbiosis_name} (ex \"Stellar Symbiosis\"): not installed.")
+        return found
+
+    game_version = read_game_version(game_directory)
+    for mod in found:
+        name = mod.get("name") or symbiosis_name
+        print(f"{name} detected ({mod.get('source')}): {mod['path']}")
+        supported = mod.get("supported_version")
+        line = f"   version {mod.get('version') or '?'}, supported_version {supported or '?'}"
+        if game_version and supported:
+            if supported_version_matches(supported, game_version):
+                line += f" - OK for Stellaris {game_version}"
+            else:
+                line += f" - does NOT cover Stellaris {game_version}"
+        print(line)
+        if mod.get("remote_file_id"):
+            label = f"   {name} (Workshop {mod['remote_file_id']})"
+            if mod.get("source") == "workshop":
+                status = workshop_item_status(mod["remote_file_id"], mod["path"], stellaris_id, online=online)
+                for status_line in describe_workshop_status(label, status, online):
+                    print(status_line)
+            elif online:
+                details = fetch_workshop_details([mod["remote_file_id"]]).get(str(mod["remote_file_id"]))
+                if details:
+                    print(f"{label}: last published {format_timestamp(details.get('time_updated'))}.")
+        else:
+            print("   Not on the Steam Workshop yet (no remote_file_id), so only the local copy is checked.")
+        conflicts = scan_mod_conflicts(mod["path"], mod_directory)
+        if conflicts:
+            print("   Conflicts with MPP:")
+            for conflict in conflicts:
+                print(f"    - {conflict}")
+            print("   Load order: for defines the mod loaded LAST wins. Put MPP below (after)"
+                  f" {name} in the launcher playset if MPP's picks & points should apply.")
+        else:
+            print("   No conflicts with MPP (it does not override MPP's defines or species archetypes),"
+                  " so their load order does not matter.")
+    hint = symbiosis_civic_hint(civic_points_base)
+    if hint:
+        print(f"   {hint}")
+    return found
+
+
+def run_update_checks(interactive=True, force=False, online=None):
+    """Everything Flex Script checks on start: game version, MPP on the Workshop, Stellar Symbiosis."""
+    print("\n-- Stellaris version --")
+    synced = check_game_update(interactive=interactive, force=force)
+    print("\n-- MPP on the Steam Workshop --")
+    check_mpp_workshop_update(online=online)
+    print("\n-- Companion mods --")
+    detect_symbiosis(report=True, online=online)
+    return synced
+
+
+def resolve_paths_quietly():
+    """
+    Non-interactive version of the path detection, for --auto/--check (never asks anything).
+    Returns a list of problems (empty = everything was found).
+    """
+    global game_directory, steam_mods_directory, mod_directory
+    global defines_van_folder_path, species_van_folder_path, defines_van_file_path, species_van_file_path
+    global defines_mod_folder_path, species_mod_folder_path, defines_mod_file_path, species_mod_file_path
+    global defines_mod_name, species_mod_arc_name
+    problems = []
+
+    if not (game_directory and os.path.isfile(os.path.join(game_directory, st_confirmation_key))):
+        game_directory = find_stellaris_in_steam_libraries()
+        if not game_directory:
+            game_directory = next((path for path in generate_game_paths()
+                                   if os.path.isfile(os.path.join(path, st_confirmation_key))), None)
+    if not game_directory:
+        problems.append("Stellaris installation not found.")
+
+    found_mpp = resolve_mpp_directory(mod_directory) or resolve_mpp_directory(steam_mods_directory) or find_mpp_in_steam_libraries()
+    if found_mpp:
+        mod_directory = found_mpp
+        steam_mods_directory = os.path.dirname(found_mpp)
+    else:
+        problems.append(f"MPP mod folder (Workshop id {mod_id}) not found.")
+
+    if game_directory:
+        for sub_folder, file_name, kind in (("defines", defines_name, "defines"), ("species_archetypes", species_arc_name, "species")):
+            folder = os.path.join(game_directory, "common", sub_folder)
+            if not os.path.isfile(os.path.join(folder, file_name)):
+                problems.append(f"Vanilla {file_name} not found in {folder}.")
+                continue
+            if kind == "defines":
+                defines_van_folder_path, defines_van_file_path = folder, os.path.join(folder, file_name)
+            else:
+                species_van_folder_path, species_van_file_path = folder, os.path.join(folder, file_name)
+
+    if found_mpp:
+        for candidates, kind in (
+            (build_file_candidates("mpp_defines.txt", defines_mod_name, defines_name, "00_defines.txt"), "defines"),
+            (build_file_candidates("mpp_species_archetypes.txt", species_mod_arc_name, species_arc_name, "00_species_archetypes.txt"), "species"),
+        ):
+            match = None
+            for file_name in candidates:
+                for dirpath, _, filenames in os.walk(found_mpp):
+                    if file_name in filenames:
+                        match = (file_name, dirpath)
+                        break
+                if match:
+                    break
+            if not match:
+                problems.append(f"MPP {kind} file not found in {found_mpp}.")
+            elif kind == "defines":
+                defines_mod_name, defines_mod_folder_path = match
+                defines_mod_file_path = os.path.join(match[1], match[0])
+            else:
+                species_mod_arc_name, species_mod_folder_path = match
+                species_mod_file_path = os.path.join(match[1], match[0])
+    return problems
+
+
+def run_headless(apply_changes, force=False, online=True):
+    """
+    flexScript --check : report game / MPP / Stellar Symbiosis status, change nothing.
+    flexScript --auto  : same, then re-sync MPP and bump supported_version if Stellaris changed
+                         (or always with --force), and save fs_settings.json. Never asks anything.
+    Returns the process exit code (0 = fine, 1 = something needs attention).
+    """
+    print(f"Flex Script v{flex_ab_v} - {'AUTO' if apply_changes else 'CHECK'} mode "
+          f"({time.strftime('%Y-%m-%d %H:%M')})")
+    had_settings = load_settings(verbose=False)
+    if not had_settings:
+        print("No fs_settings.json next to Flex Script: using automatic detection and MPP's current values.")
+    online = online and check_workshop_updates
+
+    problems = resolve_paths_quietly()
+    print(f"Stellaris folder: {game_directory or '-'}")
+    print(f"MPP folder:       {mod_directory or '-'}")
+    for problem in problems:
+        print(f"PROBLEM: {problem}")
+
+    if not apply_changes:
+        state = game_update_state()
+        print("\n-- Stellaris version --")
+        for line in describe_game_update_state(state):
+            print(line)
+        if state["changed"] or state["outdated"]:
+            print("-> Run 'flexScript --auto' (or open Flex Script) to re-sync MPP.")
+        print("\n-- MPP on the Steam Workshop --")
+        check_mpp_workshop_update(online=online)
+        print("\n-- Companion mods --")
+        detect_symbiosis(report=True, online=online)
+        return 1 if problems else 0
+
+    if problems:
+        print("\nNothing was changed: fix the problems above (open Flex Script normally to set the paths).")
+        return 1
+
+    run_update_checks(interactive=False, force=force, online=online)
+    try:
+        save_settings(verbose=False)
+        print(f"\nSettings saved to {settings_file_path()}")
+    except OSError as error:
+        print(f"\nERROR saving settings: {error}")
+        return 1
+    return 0
+
+
+####################################################################################
+
+
+
+
+
 ### MENU METHODS  ##################################################################
 
 
@@ -2366,24 +3767,24 @@ def main_menu(history):
                 previous_fs_mode = fs_mode
                 print("SERVER Mode removed. Flex Script mode reverted to:", fs_mode)
                 save_settings()  # Save the current state
-                main_menu()  # Return to main menu
-            
+                continue  # Show the (normal) main menu again
+
             elif choice == "2" or choice in p_reset:
                 prompt = proceed_confirmation(history)
                 if prompt in p_yes or prompt in p_continue:
                     main_updated()
-            
+
             elif choice == "3" or choice in p_quit:
                 shutdown("quit")  # Quit Flex Script
-    
+
             else:
                 print("Invalid choice, please try again.")
-                main_menu()  # Return to main menu
-     
+                continue
+
         else:
-            
-            prompt_text = "Enter your choice (1-11): " if mod_update_ready else "Enter your choice (1-10): "
-            choice = input(prompt_text).strip()
+
+            prompt_text = "Enter your choice (1-12): "
+            choice = input(prompt_text).strip().lower()
             separator_timer(1)
             if choice == "1" or choice in p_reset:
                 print ("### WARNING!\n\nYou have chosen to reset the settings file.\nThis will reset paths and customization values on that file and restart the whole process...\n")
@@ -2397,13 +3798,11 @@ def main_menu(history):
             elif choice in ["3", "print_header", "p_header", "print header"]:
                 print(header)  # Initial software header
                 proceed_confirmation(history=history)
-                main_menu()  # Return to main menu
             elif choice == "4" or choice in print_tut:
                 # help_prompt("print_tut", history=history)
                 print(tutorial)
                 separator_timer(2)
                 proceed_confirmation(history)
-                main_menu()  # Return to main menu
             elif choice == "5" or choice in p_settings:
                 settings_menu()  # Settings menu (to be implemented)
             elif choice == "6" or choice == "update":
@@ -2414,17 +3813,20 @@ def main_menu(history):
                 shutdown("quit")  # Quit Flex Script (to be implemented)
             elif choice in ["9", "save"]:
                 save_settings()  # Save settings
-                main_menu()  # Return to main menu
             elif choice in ["10", "load"]:
                 load_settings()  # Load settings
-                main_menu()  # Return to main menu
             elif mod_update_ready and (choice == "11" or choice in ["publish", "upload", "steam"]):
                 upload_mod_to_steam()
-                main_menu()  # Return to main menu
+            elif choice in ["12", "check", "status"]:
+                run_update_checks(interactive=True)
+                save_settings(verbose=False)  # Remember the versions that were just checked
+                proceed_confirmation(history)
+            elif choice in ["11", "publish", "upload", "steam"]:
+                print("PUBLISH becomes available after UPDATE (6) has re-synced the mod files.")
+                separator_timer(2)
             else:
                 print("Invalid choice, please try again.")
                 separator_timer(2)
-                main_menu()  # Return to main menu
 
         separator_timer(1)
     
@@ -2474,8 +3876,8 @@ def main_customization(history=None):
     
     
 def settings_menu():
+    global fs_mode, auto_update_on_game_change, check_workshop_updates
     while True:
-        global fs_mode
         print("\n##############################################")
         print("#            Flex Script Settings            #")
         print("##############################################\n")
@@ -2489,10 +3891,15 @@ def settings_menu():
         print("6. Update Species Archetypes File Name")
         print("7. Update Stellaris Confirmation Key")
         print("8. Return to Main Menu\n")
-    
-        valid_modes = ["NORMAL", "FAST", "RUSH", "DEBUG", "SERVER"]
-        choice = input("\n\nEnter your choice (1-8) or a mode: ").strip().upper()
-        
+        print("-- Updates & companion mods --")
+        print(f"9.  Toggle automatic MPP re-sync when Stellaris is updated (now: {'on' if auto_update_on_game_change else 'off'})")
+        print(f"10. Toggle the Steam Workshop update check for MPP        (now: {'on' if check_workshop_updates else 'off'})")
+        print(f"11. Set the companion mod folder manually                 (now: {symbiosis_directory or 'automatic'})")
+        print(f"    ({symbiosis_name}, ex Stellar Symbiosis)\n")
+
+        valid_modes = list(valid_fs_modes)
+        choice = input("\n\nEnter your choice (1-11) or a mode: ").strip().upper()
+
         if choice in valid_modes:
             fs_mode = choice
             separator_timer(1)
@@ -2515,10 +3922,17 @@ def settings_menu():
             update_st_confirmation_key()  # Update Stellaris Confirmation Key
         elif choice == "8":
             return  # Return to Main Menu
+        elif choice == "9":
+            auto_update_on_game_change = toggle_setting("Automatic MPP re-sync on Stellaris updates", auto_update_on_game_change)
+            save_settings()
+        elif choice == "10":
+            check_workshop_updates = toggle_setting("Steam Workshop update check", check_workshop_updates)
+            save_settings()
+        elif choice == "11":
+            update_symbiosis_directory()
         else:
             print("Invalid choice, please try again.")
             separator_timer(1)
-            settings_menu()  # Re-display settings menu
 
 
 ####################################################################################
@@ -2608,18 +4022,33 @@ def main_updated():
     separator_timer(0)
     print("### PART TWO")
     part_two_error = False
-    if steam_mods_directory and mod_directory: mod_directory = path_checker("Stellaris Mods", steam_mods_directory, mod_id)
-    else: part_two_error = True, print_sep("There was a error loading the Steam mods or MPP mod directory path...\n\nWe need to start the MPP Mod folder finding process...", 2)
+    # The saved path may be the MPP folder or (older FS versions) the Workshop "content/281990" folder above it
+    loaded_mpp = resolve_mpp_directory(mod_directory) or resolve_mpp_directory(steam_mods_directory)
+    if loaded_mpp:
+        if not same_path(loaded_mpp, mod_directory):
+            any_settings_alteration = True
+        mod_directory = loaded_mpp
+        steam_mods_directory = os.path.dirname(loaded_mpp)
+        print(f"MPP Mod folder loaded: \"{mod_directory}\"")
+    else:
+        part_two_error = True
+        print_sep("There was a error loading the Steam mods or MPP mod directory path...\n\nWe need to start the MPP Mod folder finding process...", 2)
     # if there is an error on the checked path or if it as no data... Starts the process...
-    if mod_directory is None or mod_directory == "" or steam_mods_directory is None or steam_mods_directory == "" or part_two_error:    
+    if part_two_error:
 
         any_settings_alteration = True
         part_two_error = False
-        print("\n### ATTEMPTING TO AUTOMATICALLY DETECT YOUR STELLARIS MPP MOD FOLDER ###")   
+        print("\n### ATTEMPTING TO AUTOMATICALLY DETECT YOUR STELLARIS MPP MOD FOLDER ###")
         separator_timer(2)
         mod_directory = find_mod_folder()
+        resolved_mpp = resolve_mpp_directory(mod_directory)
+        if resolved_mpp:
+            mod_directory = resolved_mpp
+            steam_mods_directory = os.path.dirname(resolved_mpp)
+        elif mod_directory:
+            print(f"Warning: \"{mod_directory}\" does not look like the MPP mod folder (no descriptor.mod with id {mod_id}).")
         if mod_directory:
-            assigning_path_suc_message(mod_directory) 
+            assigning_path_suc_message(mod_directory)
             if fs_mode == "DEBUG": print(f"DEBUG_PARTTWO_0: steam_mods_directory:{mod_directory} // steam_mods_directory:{steam_mods_directory}")
         else:
             assigning_path_unc_message("Stellaris Mod Path")
@@ -2652,8 +4081,9 @@ def main_updated():
     defines_mod_folder_path, species_mod_folder_path = find_mod_files(mod_directory)
     if defines_mod_folder_path and species_mod_folder_path:
         subject_message = defines_mod_folder_path + " and " + species_mod_folder_path
-        assigning_path_suc_message(subject_message) 
+        assigning_path_suc_message(subject_message)
         if fs_mode == "DEBUG": print(f"DEBUG_PARTTWO_0: defines_mod_folder_path:{defines_mod_folder_path} // species_mod_folder_path:{species_mod_folder_path}")
+        define_mod_files_path()   # Refresh the full file paths (the saved ones may point to old MPP file names)
     else:
         assigning_path_unc_message("Stellaris Mod MPP Files Path")
         register_problems = True
@@ -2696,16 +4126,34 @@ def main_updated():
         print_sep("Customization values loaded successfully!", 1)
 
         
-    separator_timer(1)        
-    
-    
-    ## ATTEMPT AUTO-UPDATE
-    if auto_update_enabled:
+    separator_timer(1)
+
+
+    ## GAME UPDATE, WORKSHOP & COMPANION MOD CHECKS
+    separator_timer(0)
+    print("### PART SIX")
+    print_sep("\n### CHECKING FOR STELLARIS AND MPP UPDATES ###", 1)
+    game_sync_done = False
+    previous_checks = (last_seen_stellaris_v, mpp_local_timeupdated)
+    try:
+        game_sync_done = run_update_checks(interactive=True)
+    except Exception as e:
+        print(f"### ERROR while checking for updates: {e}")
+        register_problems = True
+    if (last_seen_stellaris_v, mpp_local_timeupdated) != previous_checks:
+        any_settings_alteration = True
+    separator_timer(3)
+
+
+    ## ATTEMPT AUTO-UPDATE  (skipped when the game update check above already re-synced MPP)
+    if auto_update_enabled and not game_sync_done:
         print_sep("### ATTEMPTING TO AUTO-UPDATE MPP...", 1)
         try:
             virgin = False
-            update_mod_files()
-            print_sep("MPP files updated successfully!", 2)
+            if update_mod_files():
+                print_sep("MPP files updated successfully!", 2)
+            else:
+                register_problems = True
         except Exception as e:
             print("### ERROR: UPDATE NOT POSSIBLE")
             print(f"Something went wrong while updating...\n\nError: {e}")
@@ -2740,7 +4188,30 @@ def main_updated():
     print_sep("Calling Flex Script Menu...", 1)
     
 
+def parse_cli_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="flexScript",
+        description="Flex Script for the Stellaris mod MPP. Without options it opens the interactive menus.",
+    )
+    parser.add_argument("--auto", action="store_true",
+                        help="no questions: if Stellaris changed version, re-sync MPP with the new vanilla files, "
+                             "bump supported_version and save fs_settings.json, then exit")
+    parser.add_argument("--check", action="store_true",
+                        help="only report the Stellaris version, MPP's Workshop state and the companion mod "
+                             "Autonomus: Corpora Stellarum (ex Stellar Symbiosis); change nothing")
+    parser.add_argument("--force", action="store_true", help="with --auto: re-sync MPP even if Stellaris did not change")
+    parser.add_argument("--offline", action="store_true", help="skip the Steam Web API (Workshop) request")
+    args, _unknown = parser.parse_known_args(argv)
+    return args
+
+
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")   # Never crash on mod names the console can't print
+    cli_args = parse_cli_args(sys.argv[1:])
+    if cli_args.auto or cli_args.check:
+        sys.exit(run_headless(apply_changes=cli_args.auto and not cli_args.check,
+                              force=cli_args.force, online=not cli_args.offline))
     main_updated()  # Start with the updated main process
     while True:
         main_menu()     # Then, proceed to the main menu
