@@ -1,8 +1,6 @@
-Updated for Stellaris 4.4.*.
+Fixed: the mod did nothing on Stellaris 4.6.
 
-- Refreshed the species archetype override using the current Stellaris 4.4.4 structure.
-- Fixed biological and machine trait points/max traits after the 4.x species archetype changes.
-- Updated the supported_version metadata to v4.4.*.
-- Flex Script now detects the current MPP file names and can generate a SteamCMD upload VDF with description/changenote metadata.
-- Restored the rich Steam Workshop BBCode description formatting, including support links/buttons.
-- Leader trait tweaks remain disabled until the current leader trait issue has a safe fix.
+- Stellaris 4.6 silently skipped the mod because of its old title (with "&" and "|"). The game showed no error, the checksum stayed vanilla and you got vanilla points.
+- New mod title without those characters: More Picks and Points: Traits, Civics, Ethics [FLEX EDITION]. The files and values are unchanged.
+- If it still gives vanilla points after the update, restart the Paradox launcher so it picks up the new name, or unsubscribe and subscribe again.
+- Flex Script 2.1.4 uses the new title.

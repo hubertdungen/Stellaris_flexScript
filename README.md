@@ -1,6 +1,6 @@
 # Flex Script v2.2.0 for Stellaris MPP
 
-Welcome to the Flex Script for the Stellaris Mod "[More Picks & Points: Traits|Civics|Ethics [FLEX EDITION]](https://steamcommunity.com/sharedfiles/filedetails/?id=3038118849)" (MPP). This major update introduces a range of new features, optimizations, and user experience improvements, making the script more intuitive, versatile, and efficient.
+Welcome to the Flex Script for the Stellaris Mod "[More Picks and Points: Traits, Civics, Ethics [FLEX EDITION]](https://steamcommunity.com/sharedfiles/filedetails/?id=3038118849)" (MPP). This major update introduces a range of new features, optimizations, and user experience improvements, making the script more intuitive, versatile, and efficient.
 
 
 ## Features
@@ -40,7 +40,7 @@ Welcome to the Flex Script for the Stellaris Mod "[More Picks & Points: Traits|C
 UPDATE (menu `6`, the *Auto-Update* setting, and the automatic re-sync after a game update) rebuilds MPP's two override files from the current game files:
 
 - **`common/species_archetypes/mpp_species_archetypes.txt`** becomes a copy of the game's `00_species_archetypes.txt`, so its structure always matches the installed Stellaris. MPP's own `@variable` tweaks that differ from vanilla (for example the robot trait points) are kept, and your Flex Script values (machine/species trait points and max traits) are applied.
-- **`common/defines/mpp_defines.txt`** stays a *minimal* override with only the keys MPP changes (`ETHOS_MAX_POINTS`, `GOVERNMENT_CIVIC_POINTS_BASE`). Flex Script checks them against the game's defines and follows them if Paradox moves them to another block or renames them (you get a note). Copying the whole 200 KB `00_defines.txt` into MPP, as earlier versions did, would silently reset every define other mods change.
+- **`common/defines/mpp_defines.txt`** stays a *minimal* override with only the keys MPP changes (`ETHOS_MAX_POINTS`, `GOVERNMENT_CIVIC_POINTS_BASE`). Flex Script checks them against the game's defines and follows them if Paradox moves them to another block or renames them (you get a note). Copying the whole 200 KB `00_defines.txt` into MPP, as versions before 2.1.3 did, silently reset every define other mods change.
 - If an old MPP copy still names its defines file `00_defines.txt` (same name as the game's, so it replaces it), that file is kept as a full copy.
 - A setting that is not set yet (empty in `fs_settings.json`) keeps the value that is already in MPP's file instead of writing `None`.
 - The previous files are copied to `fs_backups/<date>-update/` next to Flex Script (never inside the mod folder, so backups are never uploaded). The newest 10 backups are kept.
@@ -130,7 +130,9 @@ If you encounter any issues or have questions, please [open an issue](https://gi
 
 ## Version History
 
-- **v2.2.0:** Stellaris 4.6. Game update awareness (re-sync + `supported_version` bump), MPP Workshop update check, companion mod (*Autonomus: Corpora Stellarum*, ex *Stellar Symbiosis*) detection, `--auto` / `--check` headless mode, Steam library detection via `libraryfolders.vdf`, backups before every update. Fixes: the saved MPP folder could point at the whole Workshop `content/281990` folder (which also made the publish step upload every subscribed mod), the update overwrote `mpp_defines.txt` with the full vanilla defines and reset MPP's robot trait points, *custom* values were never saved, values could be written as `None`, the update could not be cancelled, Enter cancelled SERVER mode preparation, `fs_settings.json` was saved in the current folder instead of next to Flex Script, and the BEAST preset table did not match the values it applies.
+- **v2.2.0:** Game update awareness (re-sync + `supported_version` bump), MPP Workshop update check, companion mod (*Autonomus: Corpora Stellarum*, ex *Stellar Symbiosis*) detection, `--auto` / `--check` headless mode, Steam library detection via `libraryfolders.vdf`, backups before every update, and the defines override now follows the block vanilla uses. Fixes: the saved MPP folder could point at the whole Workshop `content/281990` folder (which also made the publish step upload every subscribed mod), *custom* values were never saved, values could be written as `None`, the update could not be cancelled, Enter cancelled SERVER mode preparation, `fs_settings.json` was saved in the current folder instead of next to Flex Script, and the BEAST preset table did not match the values it applies.
+- **v2.1.4:** New mod title without "&" and "|". Stellaris 4.6 silently skipped the mod because of the old title (the checksum stayed vanilla, so no extra points).
+- **v2.1.3:** Stellaris 4.6 support. "Update mod files" now writes only the two MPP defines, so it no longer resets defines from other mods (Planetary Diversity bug), and keeps the mechanical trait values.
 - **v2.1.2:** Updates the publish workflow, Workshop description/changenote files, and Stellaris 4.4 MPP file detection.
 - **v2.1.1:** Adds SteamCMD helper scripts and publish menu support.
 - **v2.1.0:** Major overhaul with new features and optimizations.
@@ -140,3 +142,6 @@ If you encounter any issues or have questions, please [open an issue](https://gi
 ## License
 
 This project is licensed under the MIT License.
+
+
+<p align="center"><a href="https://dlforge.dungenlabs.com"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/branding/dlforge-logo-negative.svg"><img src="docs/branding/dlforge-logo.svg" alt="DL Forge" width="120"></picture></a></p>

@@ -284,6 +284,15 @@ def test_sync_mpp_files_end_to_end():
     assert ("NGraphics", "COLOR", '"#ffffff"') in full
     assert ("NGameplay", "ETHOS_MAX_POINTS", "5") in full and ("NGameplay", "GOVERNMENT_CIVIC_POINTS_BASE", "4") in full
     assert fs.read_mpp_values(paths[2], paths[3])["GOVERNMENT_CIVIC_POINTS_BASE"] == "6"
+    # Presets write only MPP's two defines; an old vanilla-named file only gets its values changed
+    fs.defines_van_file_path = paths[0]
+    fresh = os.path.join(mpp, "common", "defines", "fresh", "mpp_defines.txt")
+    fs.write_mpp_defines(fresh, 7, 8)
+    assert read(fresh) == "NGameplay = {\n\tETHOS_MAX_POINTS = 7\n\tGOVERNMENT_CIVIC_POINTS_BASE = 8\n}\n"
+    fs.write_mpp_defines(old_layout, 9, 9)
+    assert ("NGraphics", "COLOR", '"#ffffff"') in fs.parse_define_entries(read(old_layout))
+    assert ("NGameplay", "ETHOS_MAX_POINTS", "9") in fs.parse_define_entries(read(old_layout))
+    fs.defines_van_file_path = None
 
 
 def test_discover_symbiosis_and_conflicts():

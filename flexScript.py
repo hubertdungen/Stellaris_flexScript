@@ -86,7 +86,7 @@ defines_name = "00_defines.txt"                     # The name of the file "00_d
 species_arc_name = "00_species_archetypes.txt"      # The name of the file "00_species_archetypes..txt"  // in case paradox changes it's name
 defines_mod_name = None
 species_mod_arc_name = None
-workshop_title = "More Picks & Points: Traits|Civics|Ethics [FLEX EDITION]"
+workshop_title = "More Picks and Points: Traits, Civics, Ethics [FLEX EDITION]"
 workshop_description_name = "workshop_description.txt"
 workshop_changenote_name = "workshop_changenote.txt"
 
@@ -2612,6 +2612,32 @@ def modify_value_in_file(file_path, key, new_value):
 
 
 
+def write_mpp_defines(file_path, ethos, civics):
+    """
+    Write only the defines MPP changes. Stellaris merges defines per key.
+    Uses the block vanilla keeps each key in; a defines file named like vanilla's
+    (old MPP layout, it replaces the game's file) only gets its values changed.
+    """
+    values = {"ETHOS_MAX_POINTS": ethos, "GOVERNMENT_CIVIC_POINTS_BASE": civics}
+    if defines_van_file_path and os.path.basename(file_path).lower() == os.path.basename(defines_van_file_path).lower():
+        for key, value in values.items():
+            modify_value_in_file(file_path, key, value)
+        return
+    vanilla_index = {}
+    if defines_van_file_path and os.path.isfile(defines_van_file_path):
+        vanilla_dir = os.path.dirname(defines_van_file_path)
+        vanilla_index = index_define_keys(read_text_file(os.path.join(vanilla_dir, name))[0]
+                                          for name in sorted(os.listdir(vanilla_dir)) if name.lower().endswith(".txt"))
+    existing, has_bom = read_text_file(file_path) if os.path.isfile(file_path) else ("", False)
+    text, notes = sync_defines_text(vanilla_index, existing, values)
+    for note in notes:
+        print(f" - {note}")
+    if text != existing:
+        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        write_text_file(file_path, text, has_bom)
+
+
+
 def modify_mod_files_with_defaults(mode):
     """
     Update the mod files with default values based on mode.
@@ -2624,8 +2650,7 @@ def modify_mod_files_with_defaults(mode):
     assign_custom_mpp_vars(mode)
     
     # Modify 00_defines.txt
-    modify_value_in_file(defines_mod_file_path, "ETHOS_MAX_POINTS", values["ETHOS_MAX_POINTS"])
-    modify_value_in_file(defines_mod_file_path, "GOVERNMENT_CIVIC_POINTS_BASE", values["GOVERNMENT_CIVIC_POINTS_BASE"])
+    write_mpp_defines(defines_mod_file_path, values["ETHOS_MAX_POINTS"], values["GOVERNMENT_CIVIC_POINTS_BASE"])
     
     # Modify 00_species_archetypes.txt
     modify_value_in_file(species_mod_file_path, "@machine_trait_points", values["machine_trait_points"])
@@ -2663,8 +2688,7 @@ def modify_mod_files_custom():
     species_max_traits = ask_whole_number("\nEnter number of species_max_traits (vanilla is 5).\n\nValue: ")
     
     # Modify 00_defines.txt
-    modify_value_in_file(defines_mod_file_path, "ETHOS_MAX_POINTS", ethos_max_points)
-    modify_value_in_file(defines_mod_file_path, "GOVERNMENT_CIVIC_POINTS_BASE", civic_points_base)
+    write_mpp_defines(defines_mod_file_path, ethos_max_points, civic_points_base)
     
     # Modify 00_species_archetypes.txt
     modify_value_in_file(species_mod_file_path, "@machine_trait_points", machine_trait_points)
